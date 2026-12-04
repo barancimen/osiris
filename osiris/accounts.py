@@ -28,6 +28,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 import aiohttp
 
@@ -76,39 +77,40 @@ def parse_list(text: str) -> list[str]:
     return names
 
 
-def read_list(path: Path) -> list[str]:
-    """NotAList if the file isn't a list of usernames. A file with anything else in it, such as a
-    README, is left alone as a whole rather than looked up at a price."""
+def read_list(path: Path, parse: Callable[[str], list[str]] = parse_list, what: str = "usernames") -> list[str]:
+    """NotAList if the file isn't a list of usernames, or of what `parse` reads. A file with anything
+    else in it, such as a README, is left alone as a whole rather than looked up at a price."""
     try:
         if path.stat().st_size > LIST_MAX_BYTES:
-            raise NotAList("it's too long to be a list of usernames")
-        return parse_list(path.read_text(encoding="utf-8-sig"))
+            raise NotAList(f"it's too long to be a list of {what}")
+        return parse(path.read_text(encoding="utf-8-sig"))
     except UnicodeDecodeError:
         raise NotAList("it isn't text") from None
     except OSError as e:
         raise NotAList(e.strerror or str(e)) from None
 
 
-def find_lists(paths: list[Path]) -> list[Path]:
-    """The files given, whatever their names, and accounts.txt at the top of each folder given."""
+def find_lists(paths: list[Path], name: str = LIST_NAME) -> list[Path]:
+    """The files given, whatever their names, and accounts.txt (or `name`) at the top of each folder given."""
     found = set()
     for p in paths:
-        f = p if p.is_file() else p / LIST_NAME
+        f = p if p.is_file() else p / name
         if f.is_file():
             found.add(f)
     return sorted(found)
 
 
-def listed(paths: list[Path], quiet: bool = False) -> list[str]:
-    """The usernames in every list under these paths, each once, as first written."""
+def listed(paths: list[Path], quiet: bool = False, list_name: str = LIST_NAME,
+           parse: Callable[[str], list[str]] = parse_list, what: str = "accounts") -> list[str]:
+    """The usernames (or what `parse` reads) in every list under these paths, each once, as first written."""
     names: dict[str, str] = {}
-    for f in find_lists(paths):
+    for f in find_lists(paths, list_name):
         try:
-            for name in read_list(f):
+            for name in read_list(f, parse, what):
                 names.setdefault(name.lower(), name)
         except NotAList as e:
-            if not quiet:  # loudly if it began as a list: a slip in one line leaves out every account in it
-                log.log(logging.WARNING if e.names else logging.INFO, "%s: not read as a list of accounts: %s", f, e)
+            if not quiet:  # loudly if it began as a list: a slip in one line leaves out everything in it
+                log.log(logging.WARNING if e.names else logging.INFO, "%s: not read as a list of %s: %s", f, what, e)
     return list(names.values())
 
 

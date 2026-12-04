@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import accounts, arxiv, clean, cookies, extract, fixes, review, safety, tuning, twitter, youtube
+from . import accounts, arxiv, clean, cookies, extract, fixes, review, safety, substack, tuning, twitter, youtube
 from .arxiv import run_arxiv
 from .doi import doi_of, run_doi_pass
 from .forums import lesswrong_from_scry, run_hackernews, run_lesswrong
@@ -99,6 +99,20 @@ async def _run_lanes(store: Store, args: argparse.Namespace, lanes: list[str],
     pool = extract.WorkerPool(args.workers, args.worker_mem_mb)
     reporter = asyncio.create_task(_report(store))
     stop_on_signals()
+
+    async def generic() -> None:
+        if args.substack_hosts:  # first, so their new posts are fetched in this run
+            await substack.queue_posts(store, args.substack_hosts)
+        await run_generic(store, pool, args.workers, args.concurrency, args.per_host,
+                          args.contact, impersonate=not args.no_impersonate,
+                          keep_raw=args.keep_raw_pdfs, wayback=not args.no_wayback,
+                          crawl=args.scry_crawl, crawl_dollars=args.scry_crawl_max_dollars,
+                          doi=not args.no_doi, rules=host_rules(args.host_limit),
+                          cookies=browser_cookies, browser_ua=args.user_agent, render=args.render,
+                          render_concurrency=args.render_concurrency,
+                          chrome_profile=args.chrome_profile, challenge_wait=args.challenge_wait,
+                          refresh=refresh.get("generic", ()), pdf_at_once=args.pdf_at_once)
+
     jobs = {
         "twitter": lambda: run_twitter(store, use_scry=not args.no_scry_tweets, accounts=args.accounts,
                                        scry_dollars=args.scry_tweets_max_dollars, api_dollars=args.twitterapi_max_dollars),
@@ -113,15 +127,7 @@ async def _run_lanes(store: Store, args: argparse.Namespace, lanes: list[str],
         "youtube": lambda: run_youtube(store, args.youtube_delay, args.scry_youtube_max_dollars if args.scry_youtube else None),
         "localfile": lambda: run_localfile(store, pool, args.workers,
                                            refresh=refresh.get("localfile", ())),
-        "generic": lambda: run_generic(store, pool, args.workers, args.concurrency, args.per_host,
-                                       args.contact, impersonate=not args.no_impersonate,
-                                       keep_raw=args.keep_raw_pdfs, wayback=not args.no_wayback,
-                                       crawl=args.scry_crawl, crawl_dollars=args.scry_crawl_max_dollars,
-                                       doi=not args.no_doi, rules=host_rules(args.host_limit),
-                                       cookies=browser_cookies, browser_ua=args.user_agent, render=args.render,
-                                       render_concurrency=args.render_concurrency,
-                                       chrome_profile=args.chrome_profile, challenge_wait=args.challenge_wait,
-                                       refresh=refresh.get("generic", ()), pdf_at_once=args.pdf_at_once),
+        "generic": generic,
     }
     def report_crash(lane: str, task: asyncio.Task) -> None:  # at once: other lanes can run for hours
         if not task.cancelled() and task.exception():
@@ -191,7 +197,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         refuse_real_chrome_profile(args.chrome_profile)
     tuning.apply_arguments(args)
     lists = [Path(p).expanduser() for p in args.twitter_accounts]
-    if missing := [p for p in lists if not p.exists()]:
+    substack_lists = [Path(p).expanduser() for p in args.substacks]
+    if missing := [p for p in (*lists, *substack_lists) if not p.exists()]:
         sys.exit(f"not found: {', '.join(map(str, missing))}")
     for path in lists:
         if path.is_file():  # named outright, so it has to be a list; in a folder, only accounts.txt is read
@@ -199,7 +206,15 @@ def cmd_run(args: argparse.Namespace) -> None:
                 accounts.read_list(path)
             except ValueError as e:
                 sys.exit(f"{path} isn't a list of usernames, one per line: {e}")
-    args.accounts = accounts.listed(lists)  # none while carrying out fixes, which are for their own documents only
+    for path in substack_lists:
+        if path.is_file():  # likewise; in a folder, only substack.txt is read
+            try:
+                substack.read_list(path)
+            except ValueError as e:
+                sys.exit(f"{path} isn't a list of Substacks, one per line: {e}")
+    # none while carrying out fixes, which are for their own documents only
+    args.accounts = accounts.listed(lists)
+    args.substack_hosts = substack.listed(substack_lists)
     lanes = [lane for lane in (args.only or LANES) if lane not in args.skip]
     refresh_lanes = [lane for lane in REFRESH_LANES.get(args.refresh_pdfs, ()) if lane in lanes]
     if args.refresh_pdfs and not refresh_lanes:
@@ -392,7 +407,7 @@ async def _run_fixes(store: Store, args: argparse.Namespace) -> None:
     billed = os.environ.pop(BILLED_KEY, None)  # tweets cost money only through the fix that says so
     # these widen a run to documents nobody queued
     args.refetch_arxiv_pdfs = args.refetch_comments = args.refetch_stackexchange = False
-    args.accounts = []
+    args.accounts = args.substack_hosts = []
     try:
         ocr_langs: dict[str, list[str]] = {}
         wanted = []
@@ -731,6 +746,11 @@ def main() -> None:
     run.add_argument("--twitterapi-max-dollars", type=float, default=accounts.API_DOLLARS, metavar="N",
                      help="stop taking accounts' tweets from twitterapi.io once a run has spent about this much; the "
                           "next run carries on (default %(default)s)")
+    run.add_argument("--substacks", action="append", default=[], metavar="PATH",
+                     help="also fetch every post of the Substacks in this list: a .txt file with one Substack per line, "
+                          "as its name, its address or a link into it, or a folder with such a file named substack.txt "
+                          "at its top (repeatable). Each run adds the posts published since the last; they're fetched "
+                          "as web pages")
     tuning.add_arguments(run)
     run.set_defaults(func=cmd_run)
 

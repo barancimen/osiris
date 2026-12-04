@@ -27,7 +27,7 @@ from urllib.parse import quote, urlsplit
 
 from aiohttp import web
 
-from . import accounts, chats, cleanup, cookies, fixes, llm_summary, review, search, singlefile, tuning, tweetdb, twitter
+from . import accounts, chats, cleanup, cookies, fixes, llm_summary, review, search, singlefile, substack, tuning, tweetdb, twitter
 from .github import load_token
 from .localfile import candidate_paths
 from .report import RunReport
@@ -728,6 +728,11 @@ def _files(n: int, kind: str) -> str:
     return f"{n:,} {kind} file{'' if n == 1 else 's'}"
 
 
+def _backup_files(path: Path) -> tuple[int, int, bool]:
+    """What extract_urls.py reads in a tab-backup folder: bookmark files, Session Buddy files and the link list."""
+    return len(list(path.glob("bookmarks_*.html"))), len(list(path.glob("session-buddy-*.json"))), (path / LINK_LIST).is_file()
+
+
 def _scan_cookies(path: Path) -> dict:
     """How many cookies a file holds, without their values leaving this function."""
     if not path.is_file():
@@ -764,13 +769,20 @@ def _scan_folder(path: Path, kind: str) -> dict:
             return {"ok": False, "summary": "No chat exports or agent sessions here"}
         return {"ok": True, "summary": chats.describe(found)}
     if kind == "backups":
-        bookmarks = len(list(path.glob("bookmarks_*.html")))
-        sessions = len(list(path.glob("session-buddy-*.json")))
-        links = (path / LINK_LIST).is_file()
-        if not bookmarks and not sessions and not links:
-            return {"ok": False, "summary": f"No bookmarks_*.html, session-buddy-*.json or {LINK_LIST} here"}
+        bookmarks, sessions, links = _backup_files(path)
+        substacks, problem = 0, ""
+        if (path / substack.LIST_NAME).is_file():
+            try:
+                substacks = len(set(substack.read_list(path / substack.LIST_NAME)))
+            except ValueError as e:
+                problem = f"{substack.LIST_NAME} isn't read, because {e}"
+        if not bookmarks and not sessions and not links and not substacks:
+            return {"ok": False, "summary": problem or f"No bookmarks_*.html, session-buddy-*.json, {LINK_LIST} or "
+                                                       f"{substack.LIST_NAME} here"}
         return {"ok": True, "summary": f"{_files(bookmarks, 'bookmark')}, {_files(sessions, 'Session Buddy')}"
-                + (f", {LINK_LIST}" if links else "")}
+                + (f", {LINK_LIST}" if links else "")
+                + (f", {substacks:,} Substack{'' if substacks == 1 else 's'} listed" if substacks else "")
+                + (f". {problem}" if problem else "")}
     readable, other = Counter(), 0
     for root, dirs, names in os.walk(path):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
@@ -919,6 +931,10 @@ async def start_archive(request: web.Request) -> web.Response:
     tweet_folders = [Path(p).expanduser() for p in config["tweets"]]
     account_args = [arg for folder in tweet_folders for arg in ("--twitter-accounts", str(folder))]
     account_args += ["--twitterapi-max-dollars", f"{_number(options, 'twitterapi_dollars', float, 0, accounts.API_DOLLARS):g}"]
+    # and of Substacks in the tab-backup folders: the run takes all their posts
+    backup_folders = [Path(p).expanduser() for p in config["backups"]]
+    substack_args = [arg for folder in backup_folders if (folder / substack.LIST_NAME).is_file()
+                     for arg in ("--substacks", str(folder))]
     sources_on = (options.get("scry_twitter", True) and load_key()) or (options.get("billed_twitter") and os.environ.get(BILLED_KEY))
     # the Local files box covers everything read from your folders: local files, saved pages, tweet files and AI chats
     local_on = "localfile" in _chosen_lanes(options)
@@ -935,6 +951,9 @@ async def start_archive(request: web.Request) -> web.Response:
         for empty in (url_file, read_files):
             empty.write_text("", encoding="utf-8")
         for folder in config["backups"]:
+            path = Path(folder).expanduser()
+            if path.is_dir() and not any(await asyncio.to_thread(_backup_files, path)):
+                continue  # only a substack.txt, which the run reads
             part = out / TMP_DIR / "ui_extract.txt"
             await j.run(f"Extracting URLs from {folder}",
                         [sys.executable, str(REPO_DIR / "extract_urls.py"), "--input-dir",
@@ -957,7 +976,7 @@ async def start_archive(request: web.Request) -> web.Response:
             await j.run("Importing AI chats", j.osiris("import-chats", *(str(Path(p).expanduser()) for p in config["chats"])))
         handles = await asyncio.to_thread(accounts.listed, tweet_folders, True) if sources_on else []
         j.plan = _plan(_chosen_lanes(options), options, handles)
-        await j.run("Archiving", j.osiris(*run_args, "--mark-inputs", str(read_files), *account_args))
+        await j.run("Archiving", j.osiris(*run_args, "--mark-inputs", str(read_files), *account_args, *substack_args))
         j.plan = None
         if retried := _retry_hosts(options):  # done: later runs leave those sites alone again
             latest = load_config(out)

@@ -423,7 +423,7 @@ const HELP = {
   score: "Garbage score: the longer the bar, the more likely the text is garbled.",
 };
 const LANE_HELP = {
-  generic: "Ordinary web pages, and PDFs on the web.",
+  generic: "Ordinary web pages, PDFs on the web, and every post of the Substacks in a substack.txt.",
   localfile: "Everything in your Local files, Tweets and AI chats folders, and files that file:// links in your tab backups point to. They're only read, never changed.",
   youtube: "Video captions, plus the titles in playlists and channels. It goes slowly on purpose, so YouTube doesn't block you.",
   github: "A repository's description and README, and gists.",
@@ -518,8 +518,8 @@ function sourceHelp(source) {
 const LANE_LABEL = {generic: "Web pages and PDFs", localfile: "Local files", youtube: "YouTube", github: "GitHub", reddit: "Reddit", hackernews: "Hacker News", lesswrong: "LessWrong", stackexchange: "Stack Exchange", arxiv: "arXiv", twitter: "X (Twitter)", singlefile: "Saved pages", chat: "AI chats", skip: "Skipped on purpose"};
 const RUN_LANES = ["generic", "localfile", "youtube", "github", "reddit", "hackernews", "lesswrong", "stackexchange", "arxiv", "twitter"];
 const SOURCES = [
-  {key: "backups", title: "Tab backups", text: "Folders of bookmarks_*.html and session-buddy-*.json files, and a more.txt with one link per line.",
-   hover: "A run fetches the links in them, for each kind of link ticked under Sources below."},
+  {key: "backups", title: "Tab backups", text: "Folders of bookmarks_*.html and session-buddy-*.json files, a more.txt with one link per line, and a substack.txt with one Substack per line to get every post of each.",
+   hover: "A run fetches the links in them, for each kind of link ticked under Sources below. The posts of the Substacks in substack.txt are fetched while Web pages and PDFs is ticked, and each run adds the new ones."},
   {key: "local", title: "Local files", text: "Folders of PDFs, DjVu files, ebooks, Word documents, text files and saved web pages. Your files are only read, never changed.",
    hover: "A run reads them while Local files is ticked under Sources. Web pages, such as SingleFile's, are imported as saved pages."},
   {key: "tweets", title: "Tweets", text: "Folders of tweet files: Twitter's export as its .zip, twitter-web-exporter's .json or .html, Community Archive .json files and SQLite files. Add an accounts.txt, one username per line, to get every tweet of those accounts.",

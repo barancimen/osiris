@@ -97,6 +97,11 @@ CREATE TABLE IF NOT EXISTS twitter_accounts (  -- accounts whose every tweet is 
     scry_after INTEGER,  -- Scry: every tweet it has up to this id has been taken
     scry_count INTEGER   -- Scry: how many tweets it had up to there, to notice older ones turning up later
 );
+CREATE TABLE IF NOT EXISTS substacks (  -- Substacks whose every post is wanted (substack.py), by host
+    host       TEXT PRIMARY KEY,
+    checked_at TEXT,  -- when a run last got to the end of what's new in its archive
+    newest     TEXT   -- the date of the newest post then: the next walk stops there
+);
 CREATE TABLE IF NOT EXISTS chats (  -- the copy of each conversation that chats.py saved, by doc key
     doc_key  TEXT PRIMARY KEY,
     newest   TEXT,     -- its newest message, in any branch

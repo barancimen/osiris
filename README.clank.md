@@ -231,6 +231,7 @@ Common `osiris run` options:
 | `--scry-youtube`, `--scry-youtube-max-dollars N` | Take a video's transcript from Scry when it has one, so that video never touches YouTube. Sends your video IDs to Scry. A run stops taking them after spending N dollars (1), and the rest come from YouTube |
 | `--no-scry-tweets`, `--scry-tweets-max-dollars N` | Don't look tweets up in Scry, so that they come from twitterapi.io if keyed and otherwise stay pending. Or stop asking Scry for tweets once a run has spent N dollars on them (1), and leave the rest for the next run |
 | `--twitter-accounts PATH`, `--twitterapi-max-dollars N` | Also save every tweet of the accounts in a list, and stop taking them from twitterapi.io once a run has spent about N dollars (5). See [Every tweet of an account](#every-tweet-of-an-account). Repeatable |
+| `--substacks PATH` | Also fetch every post of the Substacks in a list. See [Every post of a Substack](#every-post-of-a-substack). Repeatable |
 | `--tries N`, `--max-retry-wait N`, `--site-down-after N`, `--site-refused-after N` | How hard to retry a web page, and when to give up on a site |
 | `--page-timeout N`, `--stall-timeout N`, `--read-timeout N`, `--book-timeout N`, `--ocr-page-timeout N`, `--ocr-document-timeout N` | Time limits in seconds. Raise `--page-timeout` (30) if large PDFs time out |
 | `--arxiv-delay N`, `--wayback-delay N`, `--stackexchange-delay N` | Seconds between requests to those services |
@@ -260,6 +261,12 @@ Web pages are imported as [saved pages](#saved-pages) rather than listed, so a p
 - **Failed URLs:** each gets every fallback pass once and is then left alone until you use `--retry-failed` or `--retry-host`. A pass that couldn't run doesn't count: if the headless browser isn't installed, that pass is skipped with one error and its links wait for a later run.
 - **Routing changes:** every run applies the current routing rules to URLs that aren't archived yet.
 - **Moving to another machine:** copy `data/` with the repo, but not `.venv`, after the run has stopped.
+
+### Every post of a Substack
+
+A file named `substack.txt` directly in a tab-backup folder is a list of Substacks, one per line. A line can be a Substack's name, such as `bitsbytesandbets`, its address, such as `bitsbytesandbets.substack.com` or a custom domain like `www.astralcodexten.com`, or any link into it, such as its archive page, a post or an `open.substack.com/pub/…` link. `#` starts a comment. A profile link such as `substack.com/@name` doesn't work, because it names a person rather than a publication. A `substack.txt` with a line that isn't a Substack is left alone as a whole, and the log and the folder's summary on the page name the line. `osiris run --substacks PATH` takes every post of those Substacks, where `PATH` is a list of any name or a folder whose `substack.txt` is read. The page passes your **Tab backups** folders by itself, and a folder there can hold just a `substack.txt`.
+
+Each run with web pages in it first asks each Substack's archive for its posts, newest first, 25 to a request and a second apart, and queues the ones not in the manifest yet as ordinary links in the generic lane, which fetches them with everything else. The first run lists the whole archive. Later runs stop at the newest post the last finished listing saw, which takes one request when nothing is new. How far each Substack has got is kept in the manifest's `substacks` table, and a listing that fails is done again from the start by the next run. Paid posts are saved as the preview Substack shows to people who don't pay, unless `--cookies` holds a paying subscriber's login, which hasn't been tested. In a test, a Substack's 47 posts were listed in a second and fetched in five, all with their full text except a placeholder post that came out thin.
 
 ## API keys
 
