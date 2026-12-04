@@ -75,8 +75,23 @@ def read_list(path: Path) -> list[str]:
 
 
 def listed(paths: list[Path], quiet: bool = False) -> list[str]:
-    """The Substacks in every list under these paths, each once."""
-    return accounts.listed(paths, quiet, LIST_NAME, parse_list, "Substacks")
+    """The Substacks in every list under these paths, each once, with or without www."""
+    hosts: dict[str, str] = {}
+    for host in accounts.listed(paths, quiet, LIST_NAME, parse_list, "Substacks"):
+        hosts.setdefault(host.removeprefix("www."), host)
+    return list(hosts.values())
+
+
+def _other_spelling(host: str) -> str | None:
+    """The same domain with or without www, where a custom domain's archive may be instead: some
+    answer only at www, and the bare name can redirect only the home page, or be parked elsewhere."""
+    if host.endswith(".substack.com"):
+        return None
+    return host.removeprefix("www.") if host.startswith("www.") else f"www.{host}"
+
+
+def _busy(e: Exception) -> bool:
+    return isinstance(e, aiohttp.ClientResponseError) and (e.status == 429 or e.status >= 500)
 
 
 def _newest(store: Store, host: str) -> str | None:
@@ -104,9 +119,19 @@ async def _page(session: aiohttp.ClientSession, host: str, cursor: str | None) -
 async def _walk(session: aiohttp.ClientSession, host: str, newest: str | None, found: list[str]) -> str:
     """Add the addresses of the posts published after `newest` to `found`, newest first, and return
     the date of the newest post."""
-    top, cursor = newest or "", None
+    try:
+        data = await _page(session, host, None)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        other = _other_spelling(host)
+        if not other or _busy(e):
+            raise
+        try:
+            data = await _page(session, other, None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            raise e from None
+        host = other
+    top = newest or ""
     while True:
-        data = await _page(session, host, cursor)
         posts = [p for p in data["posts"] if isinstance(p, dict)]
         for post in posts:
             date = str(post.get("post_date") or "")
@@ -120,6 +145,7 @@ async def _walk(session: aiohttp.ClientSession, host: str, newest: str | None, f
         if not posts or not cursor:
             return top
         await asyncio.sleep(PAGE_DELAY)
+        data = await _page(session, host, cursor)
 
 
 async def queue_posts(store: Store, hosts: list[str]) -> None:
@@ -132,8 +158,9 @@ async def queue_posts(store: Store, hosts: list[str]) -> None:
             try:
                 top = await _walk(session, host, newest, found)
             except aiohttp.ClientResponseError as e:
-                if e.status == 404:
-                    log.warning("substack: %s has no Substack archive, so it may not be a Substack", host)
+                if e.status in (404, 406):
+                    log.warning("substack: %s has no Substack archive%s, so it may not be a Substack", host,
+                                "" if host.endswith(".substack.com") else ", with or without www")
                 else:
                     log.warning("substack: %s: its archive answered HTTP %d, so the next run tries again", host, e.status)
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
