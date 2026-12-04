@@ -268,6 +268,8 @@ A file named `substack.txt` directly in a tab-backup folder is a list of Substac
 
 Each run with web pages in it first asks each Substack's archive for its posts, newest first, 25 to a request and a second apart, and queues the ones not in the manifest yet as ordinary links in the generic lane, which fetches them with everything else. The first run lists the whole archive. Later runs stop at the newest post the last finished listing saw, which takes one request when nothing is new. How far each Substack has got is kept in the manifest's `substacks` table, and a listing that fails is done again from the start by the next run. Paid posts are saved as the preview Substack shows to people who don't pay, unless `--cookies` holds a paying subscriber's login, which hasn't been tested. In a test, a Substack's 47 posts were listed in a second and fetched in five, all with their full text except a placeholder post that came out thin.
 
+`tools/substack_links.py` lists the Substack links in the archive that aren't links to posts, such as profiles, notes, and publications' home, archive and other pages, so you can decide which publications to add to a `substack.txt`. osiris fetched each of these as one ordinary page. Run `.venv/bin/python tools/substack_links.py > substack_links.tsv`. The list is tab-separated, with each link's kind, status, publication, whether that publication is in a `substack.txt` already, and title. It finds Substacks on custom domains by DNS, with one lookup per site in the archive and no request to any site, which took a minute for 5,700 sites on a small server. A bare domain counts when its `www.` address is a Substack, so a bare domain parked elsewhere can show up too.
+
 ## API keys
 
 All are optional.
