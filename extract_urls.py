@@ -10,28 +10,17 @@ import sys
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, REPO_DIR)  # works under python -I and from any cwd
+import osiris.bookmarks  # noqa: E402
 import osiris.dedup  # noqa: E402
+from osiris.bookmarks import path_of, read_export  # noqa: E402
 from osiris.dedup import keep, dedup_key, unwrap  # noqa: E402  (shared with the osiris manifest)
 
 # Only explicitly saved links: bookmarks + Session Buddy + a hand-written more.txt list, web pages and local
 # files (file://). htu_*.tsv (browser history) and twitter-Following-*.json are excluded.
 
-def unescape_attr(s):
-    # html.unescape() also decodes legacy entities without a trailing ';'
-    # (e.g. "&reg" in "&registerDownload" -> "®"), so only undo what the
-    # bookmarks exporter actually escapes.
-    return (s.replace('&quot;', '"').replace('&lt;', '<')
-             .replace('&gt;', '>').replace('&#39;', "'").replace('&amp;', '&'))
-
 def extract_bookmarks(path):
-    urls = []
-    with open(path, encoding='utf-8', errors='replace') as f:
-        content = f.read()
-    for m in re.finditer(r'HREF="([^"]*)"', content):
-        u = unescape_attr(m.group(1)).strip()
-        if u:
-            urls.append(u)
-    return urls
+    """(URL, the path of the folders it's in, or '' if it's in none) for each bookmark."""
+    return [(u, path_of(folders)) for u, folders in read_export(path)]
 
 def extract_session_buddy(path):
     urls = []
@@ -101,7 +90,7 @@ def refuse_to_overwrite(path, input_dir):
 def rules_digest():
     """Changes with the rules for choosing URLs, so that files read under older rules get read again."""
     h = hashlib.sha256()
-    for path in (__file__, osiris.dedup.__file__):
+    for path in (__file__, osiris.dedup.__file__, osiris.bookmarks.__file__):
         with open(path, 'rb') as f:
             h.update(f.read())
     return h.digest()
@@ -130,6 +119,7 @@ def main():
     ap.add_argument('--output', default=OUTPUT, help=f'URL list to write (default: {OUTPUT})')
     ap.add_argument('--manifest', help='skip backup files whose URLs this manifest already has')
     ap.add_argument('--hashes-out', help='add the files read here, for `osiris run --mark-inputs`')
+    ap.add_argument('--folders-out', help='add the folders of the bookmarks read here, for `osiris run --bookmark-folders`')
     args = ap.parse_args()
 
     d = args.input_dir
@@ -149,6 +139,7 @@ def main():
     known = already_read(args.manifest) if args.manifest else set()
     unchanged = 0
     read = []  # (key, file name)
+    folders = {}  # (URL as listed, folder path) of each bookmark that's in a folder, in the order first seen
     for path in files:
         name = os.path.basename(path)
         if args.manifest:
@@ -158,8 +149,10 @@ def main():
                 continue
             known.add(key)  # an identical copy further on needs no reading either
             read.append((key, name))
+        filed = []
         if name.startswith('bookmarks_'):
-            urls = extract_bookmarks(path)
+            filed = extract_bookmarks(path)
+            urls = [u for u, _ in filed]
         elif name == LINK_LIST:
             urls = extract_text(path)
         else:
@@ -176,6 +169,9 @@ def main():
                 seen.add(k[0])
                 ordered.append(k[1])
                 added += 1
+        for u, folder in filed:
+            if folder and keys[u] is not None:
+                folders[keys[u][1], folder] = None
         print(f'{name}: {len(urls)} total, {filtered} filtered, '
               f'{added} new, running unique {len(seen)}', file=sys.stderr)
 
@@ -188,6 +184,9 @@ def main():
     if args.hashes_out:
         with open(args.hashes_out, 'a', encoding='utf-8') as f:
             f.writelines(f'{key}\t{name}\n' for key, name in read)
+    if args.folders_out:
+        with open(args.folders_out, 'a', encoding='utf-8') as f:
+            f.writelines(json.dumps(pair, ensure_ascii=False) + '\n' for pair in folders)
 
 if __name__ == '__main__':
     main()

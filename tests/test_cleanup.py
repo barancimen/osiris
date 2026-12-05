@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from osiris import cleanup, review
+from osiris import bookmarks, cleanup, review
 from osiris.route import doc_id, route
 from osiris.store import Store
 
@@ -124,6 +124,24 @@ def test_undo(archive):
     assert decisions(out) == {docs["pdf"]: "bad", docs["web"]: "fine"}
     result = review.scan(store, out)
     assert result["text_changed"] == 0
+    assert decisions(out) == {docs["pdf"]: "bad", docs["web"]: "fine"}
+
+
+def test_undo_still_works_once_documents_have_their_bookmark_folders(archive):
+    store, out, docs = archive
+    pdf, web = store.md_path(docs["pdf"]), store.md_path(docs["web"])
+    files = {d: store.md_path(d).read_bytes() for d in docs.values()}
+    bookmarks.update(store, [("https://example.com/paper.pdf", "Papers")])  # before cleaning
+    cleanup.clean_archive(store)
+    bookmarks.update(store, [("https://example.com/page", "Reading / Later")])  # and after it
+    for path, line in ((pdf, b'\nbookmark_folders: ["Papers"]\n---\n'), (web, b'\nbookmark_folders: ["Reading / Later"]\n---\n')):
+        assert line in path.read_bytes()
+    assert cleanup.clean_archive(store).changed == 0
+    assert cleanup.undo(store) == (3, 0)
+    for path, line in ((pdf, b'\nbookmark_folders: ["Papers"]\n---\n'), (web, b'\nbookmark_folders: ["Reading / Later"]\n---\n')):
+        assert path.read_bytes() == files[path.stem].replace(b"\n---\n", line, 1)  # the original, with its folders
+    assert store.md_path(docs["text"]).read_bytes() == files[docs["text"]]
+    assert review.scan(store, out)["text_changed"] == 0  # the files changed and their text didn't
     assert decisions(out) == {docs["pdf"]: "bad", docs["web"]: "fine"}
 
 

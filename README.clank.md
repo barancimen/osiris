@@ -205,6 +205,7 @@ Nothing in osiris deletes, moves or changes your local files, tab backups, saved
 | `osiris import DIR [DIR\|FILE ...]` | Stores web pages saved as HTML files, such as SingleFile's. See [Saved pages](#saved-pages) |
 | `osiris import-tweets DIR [DIR\|FILE ...]` | Stores tweets from Twitter's export zips, bookmark exports, Community Archive files and `fetch_tweets.py`'s databases. See [Tweet files and account lists](#tweet-files-and-account-lists) |
 | `osiris import-chats DIR [DIR\|FILE ...]` | Stores conversations from Claude's, ChatGPT's and DeepSeek's exports and the Claude Conversation Exporter extension, and sessions with Claude Code, pi and omp from their logs. See [AI chats](#ai-chats) |
+| `osiris bookmark-folders [PATH ...]` | Writes the folders your bookmarks are filed in into their documents. `PATH` is a bookmark export or a folder of them, and defaults to the tab backup folders set on the page. See [Bookmark folders](#bookmark-folders) |
 | `osiris ocr` | Runs only OCR, with `--retry` and `--limit` |
 | `osiris clean` | Repairs text in documents already archived. `--dry-run`, `--undo`. See [Text cleanup](#text-cleanup) |
 | `osiris search QUERY` | Full-text search, best match first. `--lane`, `--limit`, `--json`. See [Searching](#searching) |
@@ -254,6 +255,7 @@ To archive tab backups and a folder of local files in one run, as the web page d
 python3 extract_urls.py --input-dir ~/tab_backups
 find ~/local_files -type f ! -iname '*.html' ! -iname '*.htm' -print0 | python3 -c 'import sys,pathlib; [print(pathlib.Path(p).resolve().as_uri()) for p in sys.stdin.read().split("\0") if p]' >> all_urls.md
 .venv/bin/osiris import ~/local_files
+.venv/bin/osiris bookmark-folders ~/tab_backups
 .venv/bin/osiris run
 ```
 
@@ -264,6 +266,22 @@ Web pages are imported as [saved pages](#saved-pages) rather than listed, so a p
 - **Failed URLs:** each gets every fallback pass once and is then left alone until you use `--retry-failed` or `--retry-host`. A pass that couldn't run doesn't count: if the headless browser isn't installed, that pass is skipped with one error and its links wait for a later run.
 - **Routing changes:** every run applies the current routing rules to URLs that aren't archived yet.
 - **Moving to another machine:** copy `data/` with the repo, but not `.venv`, after the run has stopped.
+
+### Bookmark folders
+
+A browser's bookmark export keeps each bookmark in the folder you filed it in. osiris saves those folders in the document of each bookmarked page, as `bookmark_folders` in its front matter:
+
+```yaml
+bookmark_folders: ["Bookmarks bar / Papers / Retrieval", "Reading list"]
+```
+
+Each entry is one folder the page is bookmarked in, written as the folders that lead to it from the outermost in, with ` / ` between them. A page bookmarked in several folders has an entry for each, and a document that several links lead to has the folders of all of them. Chrome writes the bookmarks that sit directly in Other bookmarks or Mobile bookmarks with no folder, so those get no entry. Folders are only ever added. A bookmark you move or delete later keeps the folders that earlier exports had it in.
+
+On the page, each archive run does this for the bookmark files it reads. The first run after you update osiris reads every bookmark file again, so the documents already in your archive get their folders then. From the command line, `osiris bookmark-folders ~/tab_backups` does the same for the `bookmarks_*.html` files in a folder, or for the files you name. With no path it uses the tab backup folders set on the page. Run it before `osiris run`, and the documents that run saves get their folders as they are written.
+
+Adding the folders to a document that is already saved puts one line into its front matter and changes nothing else in the file. A document that already has the right folders isn't written again, so the command can be repeated. [isis](https://github.com/barancimen/isis) sees that those files changed and reads them again. It embeds nothing again, because the text of every passage is the same as before. isis doesn't search front matter, so the folders don't show up in its results. `osiris clean --undo` still puts back the original of a document that got its folders after it was cleaned, and the original keeps the folders.
+
+The folders are kept in the manifest by each link's dedup key, in the table `bookmark_folders`, and every time a document is written its front matter gets them from there. The page passes them from `extract_urls.py --folders-out` to `osiris run --bookmark-folders`.
 
 ### Every post of a Substack
 
@@ -686,8 +704,8 @@ Everything goes in `data/`.
 
 | Path | Contents |
 |---|---|
-| `manifest.sqlite` | One row per URL: lane, status, reason, HTTP status, final URL, character count, dedup key, fallback passes tried and raw path. Also how far each listed account's tweets have been taken, which copy of each AI chat is saved, and which chat exports have been read |
-| `md/<id[:2]>/<id>.md` | YAML front matter (url, title, author, date, site, source, and `raw` when an original was kept) and the markdown body |
+| `manifest.sqlite` | One row per URL: lane, status, reason, HTTP status, final URL, character count, dedup key, fallback passes tried and raw path. Also how far each listed account's tweets have been taken, which copy of each AI chat is saved, which chat exports have been read, and the [bookmark folders](#bookmark-folders) of each bookmarked link |
+| `md/<id[:2]>/<id>.md` | YAML front matter (url, title, author, date, site, source, `raw` when an original was kept, and `bookmark_folders` for a [bookmarked page](#bookmark-folders)) and the markdown body |
 | `corpus.jsonl` | Written by `osiris export` |
 | `added.tsv` | The documents the last run added, one per line: whether each is new, had failed or was thin before, its source, title, address and file. Every `osiris run` without `--no-summary`, and every run and fix on the page, writes it again |
 | `review.sqlite` | Garbage scores and your review decisions. An archive's older `audit.sqlite` is renamed to this when it's first opened |
@@ -695,9 +713,9 @@ Everything goes in `data/`.
 | `lexicon.sqlite` | Words and hyphenated pairs seen at least twice in the archive, for rejoining words broken at line ends. Built by `osiris clean` |
 | `clean-report.tsv`, `clean-backup.sqlite` | What the last `osiris clean` changed, and the originals `--undo` puts back |
 | `search.sqlite`, `search.lock` | Only with `osiris ui --search-index` or `osiris search`: the full-text index, rebuilt from `md/` if deleted, and the lock that keeps two updates from running at once |
-| `.osiris-busy` | An empty file that `run` (with or without `--fixes`), `import`, `import-tweets`, `import-chats`, `ocr` and `clean` hold a shared lock on while they run, so that a program reading the archive, such as isis, can tell that osiris is writing to it and put off heavy work until it's done. The system drops the lock when the command ends, however it ends. `osiris.store.is_archiving(data)` tests it |
+| `.osiris-busy` | An empty file that `run` (with or without `--fixes`), `import`, `import-tweets`, `import-chats`, `bookmark-folders`, `ocr` and `clean` hold a shared lock on while they run, so that a program reading the archive, such as isis, can tell that osiris is writing to it and put off heavy work until it's done. The system drops the lock when the command ends, however it ends. `osiris.store.is_archiving(data)` tests it |
 | `logs/` | The detailed log of each of the 20 latest jobs started on the page, one file each, named by when it started and what it was |
-| `ui.json`, `ui_urls.txt`, `ui_inputs.txt` | The web interface's settings, latest URL list and the tab backups behind it |
+| `ui.json`, `ui_urls.txt`, `ui_inputs.txt`, `ui_bookmark_folders.jsonl` | The web interface's settings, latest URL list, the tab backups behind it and the folders of their bookmarks |
 | `raw/<id[:2]>/<id>.{html.zst,pdf}` | Only with `--keep-raw-pdfs`; the same id as the document in `md/`. `.html.zst` is arXiv's HTML. Budget about 2 MB per PDF |
 
 | Status | Meaning |

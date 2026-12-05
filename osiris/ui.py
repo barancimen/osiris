@@ -1021,6 +1021,7 @@ async def start_archive(request: web.Request) -> web.Response:
     options = config["options"]
     url_file = out / "ui_urls.txt"
     read_files = out / "ui_inputs.txt"  # the tab backups behind this URL list
+    folders_file = out / "ui_bookmark_folders.jsonl"  # and the folders their bookmarks are in
     run_args = _run_args(options, url_file)
     # lists of accounts in the tweet folders: the run takes all their tweets (not in _run_args: fixes never do)
     tweet_folders = [Path(p).expanduser() for p in config["tweets"]]
@@ -1043,7 +1044,7 @@ async def start_archive(request: web.Request) -> web.Response:
                 j.log(line)
 
     async def archive(j: Job) -> None:
-        for empty in (url_file, read_files):
+        for empty in (url_file, read_files, folders_file):
             empty.write_text("", encoding="utf-8")
         for folder in config["backups"]:
             path = Path(folder).expanduser()
@@ -1053,7 +1054,8 @@ async def start_archive(request: web.Request) -> web.Response:
             await j.run(f"Extracting URLs from {folder}",
                         [sys.executable, str(REPO_DIR / "extract_urls.py"), "--input-dir",
                          str(Path(folder).expanduser()), "--output", str(part),
-                         "--manifest", str(out / "manifest.sqlite"), "--hashes-out", str(read_files)])
+                         "--manifest", str(out / "manifest.sqlite"), "--hashes-out", str(read_files),
+                         "--folders-out", str(folders_file)])
             with open(url_file, "a", encoding="utf-8") as f:
                 f.write(part.read_text(encoding="utf-8"))
             part.unlink(missing_ok=True)
@@ -1071,7 +1073,8 @@ async def start_archive(request: web.Request) -> web.Response:
             await j.run("Importing AI chats", j.osiris("import-chats", *(str(Path(p).expanduser()) for p in config["chats"])))
         handles = await asyncio.to_thread(accounts.listed, tweet_folders, True) if sources_on else []
         j.plan = _plan(_chosen_lanes(options), options, handles)
-        await j.run("Archiving", j.osiris(*run_args, "--mark-inputs", str(read_files), *account_args, *substack_args))
+        await j.run("Archiving", j.osiris(*run_args, "--mark-inputs", str(read_files), "--bookmark-folders", str(folders_file),
+                                          *account_args, *substack_args))
         j.plan = None
         if retried := _retry_hosts(options):  # done: later runs leave those sites alone again
             latest = load_config(out)

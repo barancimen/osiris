@@ -1,4 +1,4 @@
-"""CLI: osiris ui | run URLFILE | import PATH | import-tweets PATH | import-chats PATH | ocr | review | clean | search QUERY | stats | export"""
+"""CLI: osiris ui | run URLFILE | import PATH | import-tweets PATH | import-chats PATH | bookmark-folders [PATH] | ocr | review | clean | search QUERY | stats | export"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import accounts, arxiv, clean, cookies, extract, fixes, review, safety, substack, tuning, twitter, verbose, youtube
+from . import accounts, arxiv, bookmarks, clean, cookies, extract, fixes, review, safety, substack, tuning, twitter, verbose, youtube
 from .arxiv import run_arxiv
 from .doi import doi_of, run_doi_pass
 from .forums import lesswrong_from_scry, run_hackernews, run_lesswrong
@@ -249,6 +249,9 @@ def cmd_run(args: argparse.Namespace) -> None:
                 if r is not None:
                     routes.append(r)
     added, known = store.add(routes)
+    if args.bookmark_folders and (filed := bookmarks.read_list(args.bookmark_folders)):
+        # before the files are marked as read: a run stopped here reads them again, and so finishes this
+        log.info("%s", bookmarks.update(store, filed))
     if args.mark_inputs:  # only now: a file marked before its URLs were saved would never be read again
         with open(args.mark_inputs, encoding="utf-8") as f:
             store.mark_inputs_read(line.rstrip("\n").split("\t", 1) for line in f if line.strip())
@@ -374,6 +377,37 @@ def cmd_import_chats(args: argparse.Namespace) -> None:
         log.warning("interrupted: progress is saved, re-run the same command to resume")
     finally:
         store.commit()
+        store.close()
+
+
+def cmd_bookmark_folders(args: argparse.Namespace) -> None:
+    paths = [Path(p).expanduser() for p in args.paths]
+    if not paths:  # the folders the page reads your tab backups from
+        try:
+            saved = json.loads((Path(args.out) / "ui.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        paths = [Path(p).expanduser() for p in saved.get("backups") or []]
+        if not paths:
+            sys.exit("name a bookmark export or a folder of them: no tab backup folders are set on the page")
+    if missing := [p for p in paths if not p.exists()]:
+        sys.exit(f"not found: {', '.join(map(str, missing))}")
+    exports = bookmarks.exports_in(paths)
+    if not exports:
+        sys.exit(f"no {bookmarks.EXPORT_GLOB} in {', '.join(map(str, paths))}")
+    store = Store(args.out)
+    try:
+        filed = []
+        for export in exports:
+            found = bookmarks.read_export(export)
+            in_folders = [(url, bookmarks.path_of(folders)) for url, folders in found if folders]
+            log.info("%s: %d bookmarks, %d of them in folders", export.name, len(found), len(in_folders))
+            filed += in_folders
+        print(bookmarks.update(store, filed))
+    except KeyboardInterrupt:
+        log.warning("interrupted: the documents already changed keep their folders, and running it again does the rest")
+        sys.exit(130)
+    finally:
         store.close()
 
 
@@ -630,7 +664,7 @@ def cmd_export(args: argparse.Namespace) -> None:
 
 
 # The commands that write to the archive, which mark it as busy while they run (see store.archiving).
-WRITERS = (cmd_run, cmd_import, cmd_import_tweets, cmd_import_chats, cmd_ocr, cmd_clean)
+WRITERS = (cmd_run, cmd_import, cmd_import_tweets, cmd_import_chats, cmd_bookmark_folders, cmd_ocr, cmd_clean)
 
 
 def main() -> None:
@@ -652,6 +686,9 @@ def main() -> None:
     run.add_argument("--mark-inputs", metavar="FILE",
                      help="once the URLs are queued, record the backup files listed here (from extract_urls.py "
                           "--hashes-out) as read, so that later runs can skip them if they haven't changed")
+    run.add_argument("--bookmark-folders", metavar="FILE",
+                     help="record the folders of the bookmarks listed here (from extract_urls.py --folders-out) and "
+                          "write them into the documents already saved; documents saved later get theirs as they're written")
     run.add_argument("--concurrency", type=int, default=tuning.FLAG_DEFAULTS["concurrency"],
                      help="max requests in flight (default: %(default)s)")
     run.add_argument("--per-host", type=int, default=tuning.FLAG_DEFAULTS["per_host"],
@@ -778,6 +815,15 @@ def main() -> None:
     chats.add_argument("paths", nargs="+", help="directories (searched recursively for .json/.jsonl/.zip) or files")
     chats.add_argument("--out", default=DEFAULT_OUT, help=f"output directory (default: {DEFAULT_OUT})")
     chats.set_defaults(func=cmd_import_chats)
+
+    folders = sub.add_parser("bookmark-folders", help="write the folders your bookmarks are filed in into their documents, "
+                                                      "as bookmark_folders in the front matter; nothing else in a document "
+                                                      "changes, and one that already has them isn't written")
+    folders.add_argument("paths", nargs="*", metavar="PATH",
+                         help=f"bookmark exports, or folders with {bookmarks.EXPORT_GLOB} in them "
+                              "(default: the tab backup folders set on the page)")
+    folders.add_argument("--out", default=DEFAULT_OUT)
+    folders.set_defaults(func=cmd_bookmark_folders)
 
     ocr = sub.add_parser("ocr", help="read PDFs with no text layer (scans) with tesseract; slow, resumable")
     ocr.add_argument("--out", default=DEFAULT_OUT, help=f"output directory (default: {DEFAULT_OUT})")

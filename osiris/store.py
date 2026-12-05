@@ -127,6 +127,11 @@ CREATE TABLE IF NOT EXISTS chat_ends (  -- each saved session's first and last m
     first   TEXT,
     last    TEXT
 );
+CREATE TABLE IF NOT EXISTS bookmark_folders (  -- where each bookmark is filed in your browser, from its bookmark exports
+    dedup_key TEXT NOT NULL,  -- of the bookmarked link, as in urls
+    path      TEXT NOT NULL,  -- its folders from the outermost in, as bookmarks.path_of writes them
+    PRIMARY KEY (dedup_key, path)
+) WITHOUT ROWID;
 """
 MIGRATIONS = {"dedup_key": "ALTER TABLE urls ADD COLUMN dedup_key TEXT",
               "raw_path": "ALTER TABLE urls ADD COLUMN raw_path TEXT",
@@ -134,6 +139,7 @@ MIGRATIONS = {"dedup_key": "ALTER TABLE urls ADD COLUMN dedup_key TEXT",
               "title": "ALTER TABLE urls ADD COLUMN title TEXT"}
 
 FRONT_MATTER_KEYS = ("id", "url", "final_url", "source", "title", "author", "date", "site", "model", "folder", "fetched_at", "raw")
+FOLDERS_KEY = "bookmark_folders"  # after those: the one value that's a list, of the bookmark folders the document's links are in
 DONE = ("ok", "thin")
 TMP_DIR = ".osiris-tmp"
 REFRESH = "refresh"  # in `tried`: this PDF is done in a refresh that hasn't finished
@@ -177,6 +183,7 @@ def now_iso() -> str:
 
 TITLE_BATCH = 500
 TITLE_READ_CHARS = 65536
+FRONT_MATTER_BYTES = 65536  # read first when only the front matter is wanted: it nearly always fits
 
 
 def md_path(out: Path, did: str) -> Path:
@@ -214,6 +221,26 @@ def _title_in_file(path: Path) -> str:
             return parse_doc(f.read(TITLE_READ_CHARS))[0].get("title") or ""  # the front matter is at the start
     except (OSError, ValueError):
         return ""
+
+
+def folders_line(paths: Iterable[str]) -> str:
+    """The front matter line for these bookmark folders: a list on one line, which is YAML as well as JSON."""
+    return f"{FOLDERS_KEY}: {json.dumps(sorted(set(paths)), ensure_ascii=False)}"
+
+
+def with_folders(raw: bytes, paths: Iterable[str]) -> bytes:
+    """A stored document with these bookmark folders as the last line of its front matter, or with
+    no such line if there are none. Every other byte stays as it is, so the text and the lines it's
+    on, counted from the end of the front matter, are the same as before. A file with no front
+    matter is returned unchanged, and so is one that only starts with a rule, as front matter does."""
+    end = raw.find(b"\n---\n", 3) if raw.startswith(b"---\n") else -1
+    lines = raw[4:end].split(b"\n") if end >= 4 else []
+    if not lines or not all(b": " in line for line in lines):
+        return raw
+    lines = [line for line in lines if not line.startswith(FOLDERS_KEY.encode() + b": ")]
+    if paths := list(paths):
+        lines.append(folders_line(paths).encode("utf-8"))
+    return b"---\n" + b"\n".join(lines) + raw[end:]
 
 
 def parse_doc(raw: str) -> tuple[dict, str]:
@@ -325,6 +352,29 @@ class Store:
                             ((key, name, now_iso()) for key, name in files))
         self.db.commit()
 
+    def add_bookmark_folders(self, rows: Iterable[tuple[str, str]]) -> int:
+        """Record (dedup key, folder path) of bookmarks. They're only ever added to: a bookmark moved
+        or deleted since keeps the folders earlier exports had it in. Returns how many are new."""
+        before = self.db.total_changes
+        self.db.executemany("INSERT OR IGNORE INTO bookmark_folders VALUES (?, ?)", rows)
+        self.db.commit()
+        return self.db.total_changes - before
+
+    def bookmark_folders(self, doc_key: str) -> list[str]:
+        """The bookmark folders of every link that shares this document."""
+        return [path for (path,) in self.db.execute(
+            "SELECT DISTINCT b.path FROM urls u JOIN bookmark_folders b ON b.dedup_key = u.dedup_key"
+            " WHERE u.doc_key = ? ORDER BY b.path", (doc_key,))]
+
+    def bookmark_folders_by_doc(self) -> dict[str, list[str]]:
+        """{doc id: its links' bookmark folders} for every stored document that has any."""
+        found: dict[str, set[str]] = {}
+        for did, path in self.db.execute(
+                "SELECT u.doc_id, b.path FROM bookmark_folders b JOIN urls u ON u.dedup_key = b.dedup_key"
+                " WHERE u.doc_id IS NOT NULL AND u.status IN ('ok', 'thin')"):
+            found.setdefault(did, set()).add(path)
+        return {did: sorted(paths) for did, paths in found.items()}
+
     def reroute(self, route_fn: Callable[[str], Route | None]) -> int:
         """Apply the current routing rules to URLs not yet archived: pending ones, and failed or
         thin ones whose lane changed (e.g. Reddit posts that failed in the generic lane before
@@ -396,6 +446,7 @@ class Store:
         self.db.execute(f"UPDATE urls SET lane = ?, doc_key = ?, doc_id = ?, tried = '', title = ? WHERE url IN ({marks})",
                         (lane, doc_key, new_id, self.title_of(new_id), *urls))
         self.commit()  # first: a crash now leaves a spare file, not a manifest row with no file
+        self.write_folders_line(new_id, self.bookmark_folders(doc_key))  # written before these links were its own
         replaced = {did for did in old if did and not self.db.execute(
             "SELECT 1 FROM urls WHERE doc_id = ? LIMIT 1", (did,)).fetchone()}
         for did in replaced:
@@ -506,6 +557,8 @@ class Store:
         )
         log.debug("manifest: %s → %s%s, %s characters, from your %s files", url, status, f" ({reason})" if reason else "",
                   f"{chars:,}", lane)
+        if folders := self.bookmark_folders(doc_key):  # the document was written before this link was its own
+            self.write_folders_line(doc_id(doc_key), folders)
         if time.monotonic() - self._last_commit > 1.0:
             self.commit()
 
@@ -545,6 +598,8 @@ class Store:
             if value:
                 # JSON strings are valid YAML scalars, so any title/author is safe
                 lines.append(f"{key}: {json.dumps(str(value), ensure_ascii=False)}")
+        if folders := self.bookmark_folders(doc_key):
+            lines.append(folders_line(folders))
         lines.append("---")
         text = "\n".join(lines) + "\n\n" + body.strip() + "\n"
 
@@ -555,6 +610,27 @@ class Store:
         os.replace(tmp, path)
         self.db.execute("UPDATE urls SET title = ? WHERE doc_key = ?", (str(meta.get("title") or ""), doc_key))
         return len(body)
+
+    def write_folders_line(self, did: str, paths: list[str]) -> bool:
+        """Make a stored document's front matter name these bookmark folders, changing nothing else
+        in the file. A file that already does is only read, as far as its front matter, and not
+        written, so that programs watching the archive for changed files see none. True if it changed."""
+        path = self.md_path(did)
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(FRONT_MATTER_BYTES)
+                if b"\n---\n" in raw[3:] and with_folders(raw, paths) == raw:
+                    return False
+                raw += f.read()
+        except FileNotFoundError:
+            return False
+        new = with_folders(raw, paths)
+        if new == raw:
+            return False
+        tmp = path.with_suffix(".md.tmp")
+        tmp.write_bytes(new)
+        os.replace(tmp, path)
+        return True
 
     def title_of(self, did: str) -> str | None:
         """The title in this document's file, or None if there's no file."""

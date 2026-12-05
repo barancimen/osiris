@@ -31,7 +31,7 @@ from pathlib import Path
 
 from . import clean, extract, review
 from .localfile import candidate_paths
-from .store import Store, now_iso
+from .store import Store, now_iso, with_folders
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +51,9 @@ class Totals:
 
 
 def _sha(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+    """Of a stored document, leaving out its bookmark folders: they can be added to a cleaned file,
+    in its front matter, and its original can still be put back."""
+    return hashlib.sha1(with_folders(text.encode("utf-8"), ())).hexdigest()
 
 
 def _split(raw: str) -> tuple[str, dict, str]:
@@ -382,6 +384,7 @@ def undo(store: Store) -> tuple[int, int]:
         return 0, 0
     backups = _backups(store.out)
     books = _Bookkeeping(store)
+    folders = store.bookmark_folders_by_doc()
     restored = skipped = 0
     try:
         for did, blob, cleaned in backups.execute("SELECT doc_id, original, cleaned FROM originals").fetchall():
@@ -394,6 +397,8 @@ def undo(store: Store) -> tuple[int, int]:
                 skipped += 1
                 continue
             original = _original(blob)
+            if did in folders:  # an original from before they were known still gets them
+                original = with_folders(original.encode("utf-8"), folders[did]).decode("utf-8")
             _write(md, original)
             _, meta, before = _split(original)
             books.follow(did, _split(raw)[2], before, meta.get("title"))
