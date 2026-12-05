@@ -360,6 +360,11 @@ class Store:
         self.db.commit()
         return self.db.total_changes - before
 
+    def dedup_key_of(self, url: str) -> str | None:
+        """The dedup key this URL's row has, or None if the manifest doesn't have the URL."""
+        row = self.db.execute("SELECT dedup_key FROM urls WHERE url = ?", (url,)).fetchone()
+        return row[0] if row else None
+
     def bookmark_folders(self, doc_key: str) -> list[str]:
         """The bookmark folders of every link that shares this document."""
         return [path for (path,) in self.db.execute(

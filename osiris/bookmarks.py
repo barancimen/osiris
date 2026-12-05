@@ -102,13 +102,18 @@ def read_list(path: str | Path) -> list[tuple[str, str]]:
 
 def record(store, pairs: Iterable[tuple[str, str]]) -> tuple[int, int]:
     """Keep each link's folder path in the manifest, whether or not the link is in it yet, under the
-    key `osiris run` gives the link. Returns (links in a folder, folder paths not recorded before)."""
-    rows = set()
+    key `osiris run` gives the link. A link the manifest has under another key, from the rules of
+    the day it was added, is recorded under that one too, so its document is found either way.
+    Returns (links in a folder, folder paths not recorded before)."""
+    rows, links = set(), set()
     for url, path in pairs:
         target = unwrap(url)  # as extract_urls.py lists it
         if path and keep(target) and (r := route(target)) is not None:
+            links.add(r.dedup_key)
             rows.add((r.dedup_key, path))
-    return len({key for key, _ in rows}), store.add_bookmark_folders(sorted(rows))
+            if (stored := store.dedup_key_of(r.url)) and stored != r.dedup_key:
+                rows.add((stored, path))
+    return len(links), store.add_bookmark_folders(sorted(rows))
 
 
 def write_into_documents(store) -> tuple[int, int]:

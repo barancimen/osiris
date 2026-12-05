@@ -155,6 +155,20 @@ def test_links_pointed_at_a_document_after_it_was_written_bring_their_folders(tm
     store.close()
 
 
+def test_a_link_the_manifest_keyed_under_older_rules_still_gets_its_folders(tmp_path: Path):
+    store = Store(tmp_path / "data")
+    url = "https://example.com/slides"
+    path = saved(store, url)
+    store.db.execute("UPDATE urls SET dedup_key = 'https://example.com/slides#/1' WHERE url = ?", (route(url).url,))
+    store.commit()
+    assert bookmarks.record(store, [(url, "Talks")]) == (1, 2)  # one link, under the key it gets now and the one it has
+    assert bookmarks.write_into_documents(store) == (1, 1)
+    assert front_matter(path)[-1] == 'bookmark_folders: ["Talks"]'
+    saved(store, url, "Fetched again. " * 30)
+    assert front_matter(path)[-1] == 'bookmark_folders: ["Talks"]'
+    store.close()
+
+
 def test_a_file_with_no_front_matter_is_left_alone(tmp_path: Path):
     store = Store(tmp_path / "data")
     path = store.md_path("0123456789abcdef")
