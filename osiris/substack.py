@@ -4,22 +4,25 @@ A list is substack.txt at the top of a folder of tab backups, or a file of any n
 --substacks. A line can be a Substack's name, its address (a custom domain too) or any link into it.
 Each run that fetches web pages first asks each Substack's archive (/api/v1/archive) for its posts,
 newest first, down to the newest post the last finished walk saw, and queues them in the generic
-lane like any other link. The first walk lists the whole archive. How far each Substack has got is
+lane like any other link. The archive is asked the way Chrome would ask, because Substack's Cloudflare
+refuses plain Python clients from some connections. The first walk lists the whole archive. How far each Substack has got is
 kept in the manifest's substacks table.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import aiohttp
+from curl_cffi import CurlError
+from curl_cffi.requests import AsyncSession
 
 from . import accounts
-from .generic import BROWSER_UA, parse_retry_after
+from .generic import parse_retry_after
 from .route import route
 from .store import Store, now_iso
 
@@ -33,6 +36,7 @@ FIRST_WAIT = 10.0  # seconds before trying such a page again, doubled each time 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]*", re.I)  # name.substack.com
 HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,63}", re.I)
 APP_LINK = re.compile(r"/pub/([a-z0-9-]+)", re.I)  # open.substack.com/pub/name/p/post
+CURL_WORDS = re.compile(r"^Failed to perform, curl: \(\d+\) |\.? See https://curl\.se\S* first for more details\.$")
 
 
 def publication(line: str) -> str | None:
@@ -90,8 +94,16 @@ def _other_spelling(host: str) -> str | None:
     return host.removeprefix("www.") if host.startswith("www.") else f"www.{host}"
 
 
+class Refused(Exception):
+    """The archive answered with an HTTP error."""
+
+    def __init__(self, status: int):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
 def _busy(e: Exception) -> bool:
-    return isinstance(e, aiohttp.ClientResponseError) and (e.status == 429 or e.status >= 500)
+    return isinstance(e, Refused) and (e.status == 429 or e.status >= 500)
 
 
 def _newest(store: Store, host: str) -> str | None:
@@ -99,35 +111,39 @@ def _newest(store: Store, host: str) -> str | None:
     return row[0] if row else None
 
 
-async def _page(session: aiohttp.ClientSession, host: str, cursor: str | None) -> dict:
+async def _page(session: AsyncSession, host: str, cursor: str | None) -> dict:
     params = {"sort": "new", "limit": PAGE, **({"cursor": cursor} if cursor else {})}
     for attempt in range(TRIES):
-        async with session.get(f"https://{host}/api/v1/archive", params=params) as resp:
-            if (resp.status == 429 or resp.status >= 500) and attempt < TRIES - 1:
-                wait = parse_retry_after(resp.headers.get("Retry-After")) or FIRST_WAIT * 2**attempt
-                log.info("substack: %s: HTTP %d, trying again in %.0f seconds", host, resp.status, wait)
-                await asyncio.sleep(wait)
-                continue
-            resp.raise_for_status()
-            data = await resp.json(content_type=None)
-            if not isinstance(data, dict) or not isinstance(data.get("posts"), list):
-                raise ValueError("its archive sent something that isn't a page of posts")
-            return data
+        resp = await session.get(f"https://{host}/api/v1/archive", params=params, allow_redirects=True)
+        if (resp.status_code == 429 or resp.status_code >= 500) and attempt < TRIES - 1:
+            wait = parse_retry_after(resp.headers.get("Retry-After")) or FIRST_WAIT * 2**attempt
+            log.info("substack: %s: HTTP %d, trying again in %.0f seconds", host, resp.status_code, wait)
+            await asyncio.sleep(wait)
+            continue
+        if resp.status_code >= 400:
+            raise Refused(resp.status_code)
+        try:
+            data = json.loads(resp.content)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get("posts"), list):
+            raise ValueError("its archive sent something that isn't a page of posts")
+        return data
     raise AssertionError("unreachable")
 
 
-async def _walk(session: aiohttp.ClientSession, host: str, newest: str | None, found: list[str]) -> str:
+async def _walk(session: AsyncSession, host: str, newest: str | None, found: list[str]) -> str:
     """Add the addresses of the posts published after `newest` to `found`, newest first, and return
     the date of the newest post."""
     try:
         data = await _page(session, host, None)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+    except (Refused, CurlError, ValueError) as e:
         other = _other_spelling(host)
         if not other or _busy(e):
             raise
         try:
             data = await _page(session, other, None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        except (Refused, CurlError, ValueError):
             raise e from None
         host = other
     top = newest or ""
@@ -151,21 +167,20 @@ async def _walk(session: aiohttp.ClientSession, host: str, newest: str | None, f
 async def queue_posts(store: Store, hosts: list[str]) -> None:
     """Queue the posts of these Substacks that aren't in the manifest yet."""
     log.info("substack: listing the new posts of %d Substack%s", len(hosts), "" if len(hosts) == 1 else "s")
-    async with aiohttp.ClientSession(headers={"User-Agent": BROWSER_UA, "Accept": "application/json"},
-                                     timeout=aiohttp.ClientTimeout(total=60)) as session:
+    async with AsyncSession(impersonate="chrome", headers={"Accept": "application/json"}, timeout=60) as session:
         for host in hosts:
             newest, found, top = _newest(store, host), [], None
             try:
                 top = await _walk(session, host, newest, found)
-            except aiohttp.ClientResponseError as e:
+            except Refused as e:
                 if e.status in (404, 406):
                     log.warning("substack: %s has no Substack archive%s, so it may not be a Substack", host,
                                 "" if host.endswith(".substack.com") else ", with or without www")
                 else:
                     log.warning("substack: %s: its archive answered HTTP %d, so the next run tries again", host, e.status)
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            except (CurlError, ValueError) as e:
                 log.warning("substack: %s: its archive couldn't be read, so the next run tries again: %s",
-                            host, str(e) or type(e).__name__)
+                            host, CURL_WORDS.sub("", str(e)) or type(e).__name__)
             added = store.add(r for r in map(route, found) if r)[0] if found else 0
             if top is not None:
                 store.db.execute("INSERT OR REPLACE INTO substacks (host, checked_at, newest) VALUES (?, ?, ?)",
