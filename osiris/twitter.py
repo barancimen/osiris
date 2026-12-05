@@ -37,6 +37,7 @@ SCRY_DOLLARS = 1.0
 SCRY_BATCH = 80  # tweets asked for at once: Scry refuses a result much over 35 KB of them
 SCRY_NAMES = 300  # accounts' names asked for at once
 SCRY_TOO_MUCH = "query_resource_limit_exceeded"
+SCRY_SATURATED = "egress_budget_saturated"  # the account's tweets for the day are used up: about 2,000, refilling slowly
 SCRY_REFUSALS = 3  # single tweets refused in a row before Scry is left alone for the run
 # The newest observation of each tweet, from the raw relation: twitter.tweets_latest does the same
 # fold but reads every column, which cost 13 times as much for the same tweets. A tweet's whole text
@@ -150,7 +151,8 @@ def _ids_sql(ids) -> str:
 
 
 class ScryTweets:
-    """Scry's tweets, asked for a batch at a time until the run's money for them is spent."""
+    """Scry's tweets, asked for a batch at a time until the run's money for them is spent or Scry's
+    daily limit on tweets is reached."""
 
     def __init__(self, client: ScryClient, max_dollars: float = SCRY_DOLLARS):
         self.client = client
@@ -158,13 +160,25 @@ class ScryTweets:
         self.stop_at = ScryClient.spent_nanodollars + int(max_dollars * 1e9)
         self.batch = SCRY_BATCH
         self.refused = 0
+        self.saturated = False
 
     @property
     def spent(self) -> bool:
-        return ScryClient.spent_nanodollars >= self.stop_at
+        return self.saturated or ScryClient.spent_nanodollars >= self.stop_at
+
+    @property
+    def limit(self) -> str:
+        """The limit that stopped Scry, for the log."""
+        return "Scry's daily limit on tweets" if self.saturated else f"the ${self.max_dollars:g} limit for Scry"
+
+    def saturates(self, e: ScryError) -> bool:
+        """Whether the error is Scry's daily limit, which ends Scry's part in the run as the money running out does."""
+        if e.code == SCRY_SATURATED:
+            self.saturated = True
+        return e.code == SCRY_SATURATED
 
     async def rows(self, ids: list[str], author_id: str | None = None) -> tuple[dict[str, dict], list[str]]:
-        """(a row for each tweet Scry has, the ids not asked about because the money ran out).
+        """(a row for each tweet Scry has, the ids not asked about because the money or the daily limit ran out).
         `author_id`: the ids are all this account's, which Scry then finds far more cheaply."""
         found: dict[str, dict] = {}
         todo = [i for i in ids if i.isdigit()]
@@ -176,6 +190,8 @@ class ScryTweets:
                     f"SELECT {SCRY_COLUMNS} FROM twitter.tweets WHERE {where}tweet_id IN ({','.join(batch)})"
                     f" GROUP BY tweet_id LIMIT {len(batch)}", max_seconds=120)
             except ScryError as e:
+                if self.saturates(e):
+                    break
                 if e.code != SCRY_TOO_MUCH:
                     raise
                 if len(batch) > 1:  # too much text for one answer: ask for less
@@ -184,6 +200,8 @@ class ScryTweets:
                 try:  # one tweet too long for an answer, as an X article can be
                     found.update((r["id"], r) for r in await self._in_pieces(batch[0], where))
                 except ScryError as again:
+                    if self.saturates(again):
+                        break
                     self.refused += 1
                     if again.code != SCRY_TOO_MUCH or self.refused >= SCRY_REFUSALS:  # it isn't the size of one tweet, then
                         raise
@@ -213,11 +231,11 @@ class ScryTweets:
 async def _from_scry(scry: ScryTweets, ids: list[str],
                      author: tuple[str, str, str | None] | None = None) -> tuple[dict[str, dict], list[str]]:
     """(tweets from Scry's archive in twitterapi.io's shape, so one renderer serves both; the ids
-    not asked about because the money ran out). `author`: (id, username, name) when the ids are
-    all one account's."""
+    not asked about because the money or the daily limit ran out). `author`: (id, username, name)
+    when the ids are all one account's."""
     tweets, left = await scry.rows(ids, author[0] if author else None)
     quoted, unasked = await scry.rows(sorted({t["quoted_id"] for t in tweets.values() if t["quoted_id"] != "0"} - tweets.keys()))
-    if unasked:  # the money ran out between the two: a tweet waits rather than lose what it quotes
+    if unasked:  # Scry stopped between the two: a tweet waits rather than lose what it quotes
         cut = set(unasked)
         left = [*left, *(tid for tid, t in tweets.items() if t["quoted_id"] in cut)]
         tweets = {tid: t for tid, t in tweets.items() if t["quoted_id"] not in cut}
@@ -225,8 +243,23 @@ async def _from_scry(scry: ScryTweets, ids: list[str],
     # some observations carry the author's id but not the handle
     blank = sorted({t["author_id"] for t in everything.values() if not t["author_handle"]} - ({author[0]} if author else set()))
     names: dict[str, tuple[str, str]] = {}
+    unnamed: set[str] = set()  # authors the daily limit came before
     for i in range(0, len(blank), SCRY_NAMES):
-        names.update(await scry_names(scry.client, blank[i : i + SCRY_NAMES]))
+        if scry.saturated:
+            unnamed = set(blank[i:])
+            break
+        try:
+            names.update(await scry_names(scry.client, blank[i : i + SCRY_NAMES]))
+        except ScryError as e:
+            if not scry.saturates(e):
+                raise
+            unnamed = set(blank[i:])
+            break
+    if unnamed:  # and a tweet waits rather than lose who wrote it, or who wrote what it quotes
+        held = {tid for tid, t in tweets.items()
+                if t["author_id"] in unnamed or everything.get(t["quoted_id"], {}).get("author_id") in unnamed}
+        left = [*left, *held]
+        tweets = {tid: t for tid, t in tweets.items() if tid not in held}
 
     def who(t: dict) -> dict:
         if author and t["author_id"] == author[0]:
@@ -349,7 +382,7 @@ async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api_ke
     if asked:
         log.info("twitter: %d of %d tweets found in Scry's archive", in_scry, asked)
     if scry and scry.spent and waiting:
-        log.warning("twitter: reached the $%g limit for Scry; %d tweets wait for the next run", scry.max_dollars, waiting)
+        log.warning("twitter: reached %s; %d tweets wait for the next run", scry.limit, waiting)
     elif waiting:
         log.info("twitter: %d tweets wait for the next run", waiting)
     if in_scry < asked and not api_key:

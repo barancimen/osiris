@@ -283,7 +283,7 @@ async def _collect(scry: ScryTweets, handles: list[str]) -> dict[str, dict]:
 
 async def _archive(store: Store, saver: Saver, scry: ScryTweets, handle: str, author: tuple[str, str, str | None]) -> bool:
     """Save the tweets Scry's archive has for the account and that aren't saved yet, oldest first.
-    False if the money for Scry ran out before the end."""
+    False if the money for Scry or its daily limit on tweets ran out before the end."""
     aid = author[0]
     state = _state(store, handle)
     after, count = state["scry_after"] or 0, state["scry_count"] or 0
@@ -294,9 +294,14 @@ async def _archive(store: Store, saver: Saver, scry: ScryTweets, handle: str, au
             after = count = 0
     saved = 0
     while not scry.spent:
-        ids = [r["id"] for r in await scry.client.query(
-            f"SELECT toString(tweet_id) AS id FROM twitter.tweets_by_author WHERE author_id = {aid}"
-            f" AND tweet_id > {after} GROUP BY tweet_id ORDER BY tweet_id LIMIT {SCRY_PAGE}")]
+        try:
+            ids = [r["id"] for r in await scry.client.query(
+                f"SELECT toString(tweet_id) AS id FROM twitter.tweets_by_author WHERE author_id = {aid}"
+                f" AND tweet_id > {after} GROUP BY tweet_id ORDER BY tweet_id LIMIT {SCRY_PAGE}")]
+        except ScryError as e:
+            if not scry.saturates(e):
+                raise
+            break
         tweets, left = await _from_scry(scry, [i for i in ids if not saver.has(i)], author)
         saved += saver.save(tweets.values(), "tweet:scry")
         reached = min(map(int, left)) - 1 if left else int(ids[-1]) if ids else after
@@ -309,8 +314,7 @@ async def _archive(store: Store, saver: Saver, scry: ScryTweets, handle: str, au
         if len(ids) < SCRY_PAGE:
             log.info("twitter: @%s: %s tweets saved from Scry's archive, which has %s", handle, f"{saved:,}", f"{count:,}")
             return True
-    log.warning("twitter: @%s: reached the $%g limit for Scry after %s tweets; the next run carries on",
-                handle, scry.max_dollars, f"{saved:,}")
+    log.warning("twitter: @%s: reached %s after %s tweets; the next run carries on", handle, scry.limit, f"{saved:,}")
     return False
 
 
