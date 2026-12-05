@@ -612,6 +612,13 @@ async def llm_summary_start(request: web.Request) -> web.Response:
     return web.json_response({"busy": True})
 
 
+async def llm_summary_cancel(request: web.Request) -> web.Response:
+    """Stop waiting for the summary asked for; DeepSeek's answer, if it comes, is dropped."""
+    if _llm_busy(request.app):
+        request.app["llm_task"].cancel()
+    return web.json_response({"busy": False})
+
+
 async def _llm_summary(app: web.Application) -> None:
     out, job = app["out"], app["job"]
     job.log(f"{llm_summary.START} and issues: {llm_summary.MODEL} is reading the archive's counts, settings and log")
@@ -624,6 +631,9 @@ async def _llm_summary(app: web.Application) -> None:
         extras = {"config": load_config(out), "keys": _keys(), "browser": _has_browser(), "review": counts, "log": list(job.lines),
                   "job": {"name": job.name, "state": job.state, "step": job.step, "started": job.started, "finished": job.finished}}
         lines, usage = await llm_summary.summarize(out, extras)
+    except asyncio.CancelledError:
+        job.log(llm_summary.CANCELLED)
+        raise
     except llm_summary.Failed as e:
         job.log(f"{llm_summary.FAILED}: {e}")
         return
@@ -1752,6 +1762,7 @@ def make_app(out: str | os.PathLike, search_index: bool = False) -> web.Applicat
         web.get("/api/cleanup/report", cleanup_report),
         web.post("/api/job/stop", stop_job),
         web.post("/api/llm-summary", llm_summary_start),
+        web.post("/api/llm-summary/cancel", llm_summary_cancel),
         web.post("/api/decide", decide),
         web.post("/api/review/choose", choose_version),
         web.post("/api/delete", delete_document),

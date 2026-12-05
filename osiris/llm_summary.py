@@ -33,6 +33,7 @@ README = Path(__file__).resolve().parent.parent / "README.clank.md"
 PAGE = Path(__file__).with_name("ui.html")  # its list of what each failure reason means
 HOSTS, EXAMPLES, TOP_HOSTS, LOG_LINES, LINE_CHARS, DAYS = 10, 5, 50, 150, 300, 14
 START, END, FAILED = "--- LLM summary of current status", "--- End of the LLM summary", "--- LLM summary failed"
+CANCELLED = "--- LLM summary cancelled"
 STATUSES = ("pending", "ok", "thin", "failed", "skipped")
 STATUS_NAMES = {"pending": "waiting", "ok": "saved", "thin": "thin", "failed": "failed", "skipped": "skipped"}
 # The boxes' labels as the page and the manual name them (tests/test_llm_summary.py checks them against ui.html).
@@ -262,7 +263,7 @@ def log_tail(lines: list[str]) -> list[str]:
     for line in lines:
         if START in line:
             inside = True
-        elif inside and (END in line or FAILED in line):
+        elif inside and (END in line or FAILED in line or CANCELLED in line):
             inside = False
         elif not inside and line.strip():
             kept.append(line[:LINE_CHARS])
