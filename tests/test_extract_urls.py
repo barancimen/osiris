@@ -41,9 +41,9 @@ def session_buddy_files(folder: Path) -> None:
                     "folders": [{"id": "f1", "state": "maximized", "links": [{"url": u, "title": "t", "id": u} for u in SAVED]}]}]
     history = [{"id": "h1", "type": "snapshot-scheduled", "created": 1, "instant": 1,
                 "windows": [{"id": "w1", "state": "normal", "tabs": [{"url": u, "title": "t", "id": u, "active": False} for u in SEEN]}]}]
-    (folder / "session-buddy-backup-2026-03-28-20-25-59.json").write_text(json.dumps(
-        {"format": "nxs.json.v2", "backupId": "b", "created": "2026-03-28T17:26:05.661Z", "collections": collections, "history": history}))
-    (folder / "session-buddy-export-2026-06-26-09-19-26.json").write_text(json.dumps(
+    (folder / "session-buddy-backup-2026-01-02-03-04-05.json").write_text(json.dumps(
+        {"format": "nxs.json.v2", "backupId": "b", "created": "2026-01-02T03:04:05.000Z", "collections": collections, "history": history}))
+    (folder / "session-buddy-export-2026-02-03-04-05-06.json").write_text(json.dumps(
         {"collections": [{"title": "Later", "folders": [{"state": "minimized", "links": [{"url": "https://saved.example/d", "title": "t"}]}]}]},
         indent=2))
 
