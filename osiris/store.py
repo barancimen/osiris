@@ -473,6 +473,13 @@ class Store:
             f"UPDATE urls SET {assignments}, attempts = attempts + 1 WHERE doc_key = ?",
             (*cols.values(), doc_key),
         )
+        if log.isEnabledFor(logging.DEBUG):
+            final = fields.get("final_url")
+            facts = [f"{fields['chars']:,} characters" if fields.get("chars") is not None else "",
+                     f"HTTP {fields['http_status']}" if fields.get("http_status") else "",
+                     f"ended at {final}" if final and final != doc_key else ""]
+            log.debug("manifest: %s → %s%s%s", doc_key, status, f" ({reason})" if reason else "",
+                      "".join(f", {fact}" for fact in facts if fact))
         if time.monotonic() - self._last_commit > 1.0:
             self.commit()
 
@@ -497,6 +504,8 @@ class Store:
             (lane, doc_key, doc_id(doc_key), status, reason, chars, final_url, now_iso(), self.title_of(doc_id(doc_key)),
              url, doc_key),
         )
+        log.debug("manifest: %s → %s%s, %s characters, from your %s files", url, status, f" ({reason})" if reason else "",
+                  f"{chars:,}", lane)
         if time.monotonic() - self._last_commit > 1.0:
             self.commit()
 
@@ -576,6 +585,7 @@ class Store:
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_bytes(zstandard.ZstdCompressor(level=3).compress(data))
             os.replace(tmp, path)
+        log.debug("kept the download of %s as %s", doc_key, path.relative_to(self.out))
         for other in path.parent.glob(f"{did}.*"):  # an earlier copy in another format
             if other != path:
                 other.unlink(missing_ok=True)

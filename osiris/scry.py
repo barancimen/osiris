@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from typing import Iterable
 
 import aiohttp
@@ -18,6 +19,7 @@ TOOL_URL = "https://api.scry.io/mcp"  # Scry's tools that aren't queries, called
 # its 50 MB response cap (~$5 once the free egress band is used up), so a modest wallet admits
 # one query at a time. Our largest responses (10k-comment threads) stay well under this.
 MAX_EXPOSURE_NANODOLLARS = 500_000_000  # $0.50
+SQL_CHARS = 300  # of a query, in the detailed log
 
 
 class ScryError(Exception):
@@ -29,6 +31,11 @@ class ScryError(Exception):
 def sql_list(values: Iterable[str]) -> str:
     """Values for a SQL IN (...)."""
     return ",".join("'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'" for v in values)
+
+
+def _short(sql: str) -> str:
+    sql = " ".join(sql.split())
+    return sql if len(sql) <= SQL_CHARS else sql[:SQL_CHARS] + "…"
 
 
 def load_key() -> str | None:
@@ -48,6 +55,7 @@ class ScryClient:
         headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "text/plain",
                    "x-scry-max-seconds": str(max_seconds), "x-scry-max-exposure": str(MAX_EXPOSURE_NANODOLLARS)}
         async with self.slots:
+            started = time.monotonic()
             for attempt in range(1, 4):
                 try:
                     async with self.session.post(API_URL, data=sql, headers=headers,
@@ -61,8 +69,11 @@ class ScryClient:
                 ScryClient.spent_nanodollars += data.get("spend_nanodollars") or 0
                 if "rows" in data:
                     names = [c["name"] for c in data["columns"]]
+                    log.debug("scry: %s → %d rows, $%.4f, %.1f s", _short(sql), len(data["rows"]),
+                              (data.get("spend_nanodollars") or 0) / 1e9, time.monotonic() - started)
                     return [dict(zip(names, row)) for row in data["rows"]]
                 error = data.get("error") or data
+                log.debug("scry: %s → %s, %.1f s", _short(sql), error.get("code"), time.monotonic() - started)
                 raise ScryError(f"{error.get('code')}: {error.get('message')}", error.get("code"))
         raise ScryError("scry unreachable")
 

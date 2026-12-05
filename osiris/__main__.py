@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import accounts, arxiv, clean, cookies, extract, fixes, review, safety, substack, tuning, twitter, youtube
+from . import accounts, arxiv, clean, cookies, extract, fixes, review, safety, substack, tuning, twitter, verbose, youtube
 from .arxiv import run_arxiv
 from .doi import doi_of, run_doi_pass
 from .forums import lesswrong_from_scry, run_hackernews, run_lesswrong
@@ -636,6 +636,8 @@ WRITERS = (cmd_run, cmd_import, cmd_import_tweets, cmd_import_chats, cmd_ocr, cm
 def main() -> None:
     load_env()
     parser = argparse.ArgumentParser(prog="osiris", description=__doc__)
+    parser.add_argument("--verbose", action="store_true",
+                        help="also log every web request, Scry query, outcome, retry and error (before the command)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     run = sub.add_parser("run", help="fetch and extract every pending URL (resumable)")
@@ -836,8 +838,7 @@ def main() -> None:
     safety.install(args.out, *([Path(args.output).resolve().parent] if getattr(args, "output", None) else []))
     # for the extraction workers, which repair line-end hyphens with the archive's own vocabulary
     os.environ[clean.LEXICON_ENV] = str(Path(args.out).resolve() / clean.LEXICON_FILE)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S",
-                        stream=sys.stderr)
+    verbose.setup(args.verbose or os.environ.get(verbose.ENV) == "1")
     if args.func in WRITERS:  # so that isis, reading the archive, waits for it to be done before saving its index
         with archiving(args.out):
             args.func(args)

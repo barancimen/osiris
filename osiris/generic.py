@@ -435,6 +435,7 @@ class GenericPass:
         self.pdf_only = pdf_only  # a refreshed PDF isn't replaced by whatever page its URL now serves
         self.keep_raw = keep_raw
         self.pass_name = pass_name  # fallback passes mark each URL they finish in `tried`
+        self.label = f"generic ({pass_name})" if pass_name else "generic"  # for the detailed log
         self.rules = rules
         self.client = client
         self.reader = reader
@@ -463,6 +464,7 @@ class GenericPass:
             unfinished = halt = False  # halt: leave this site's links as they are, for the next run
             try:
                 if self.live and scholar.blocked() and scholar.is_google(url):
+                    log.debug("%s: %s waits, because Google Scholar blocked this run", self.label, url)
                     unfinished = halt = True
                     continue
                 fetched = await self.client.fetch(scholar.fetch_url(url) if self.live else url)
@@ -496,6 +498,8 @@ class GenericPass:
                 if retry:
                     requeue = url
                     cooldown = fetched.retry_after or min(2 ** self.attempts[url] + random.uniform(0, 2), MAX_COOLDOWN)
+                    log.debug("%s: %s: %s, asking again in %.0f s (attempt %d of %d)", self.label, url, reason, cooldown,
+                              self.attempts[url] + 1, MAX_ATTEMPTS)
                 else:
                     self._fail(url, reason, fetched)
             except asyncio.CancelledError:
@@ -510,8 +514,15 @@ class GenericPass:
                     self._mark_tried(url)
                     if self.progress:
                         self.progress.one()
-                for lost in sched.done(key, requeue, cooldown, drop is not None or halt,
-                                       only_host=host_of(url) if drop is not None else None):
+                lost_links = sched.done(key, requeue, cooldown, drop is not None or halt,
+                                        only_host=host_of(url) if drop is not None else None)
+                if lost_links and halt:
+                    log.debug("%s: %d more links of %s wait for the next run", self.label, len(lost_links), key)
+                elif lost_links:
+                    log.debug("%s: %s: %s, so its other %d links are marked %s without being asked", self.label,
+                              host_of(url), "connection failures in a row" if drop == "host_down" else "refused too often",
+                              len(lost_links), drop)
+                for lost in lost_links:
                     if halt:
                         continue
                     self._fail(lost, drop, Fetched())
@@ -527,6 +538,7 @@ class GenericPass:
         if self.progress:
             self.progress.failed += 1
         if self.prev_chars is not None and not (self.failures_too and self.prev_chars.get(url, -1) < 0):
+            log.debug("%s: %s: %s, so it keeps what it had", self.label, url, reason)
             return  # upgrade pass: keep the pass-1 record
         self.store.record(url, "failed", reason, http_status=f.status or None, final_url=f.final_url,
                           content_type=f.content_type, **({"raw_path": raw_path} if raw_path else {}))
@@ -569,6 +581,7 @@ class GenericPass:
             self._fail(url, res.get("error") or "no_text", f, raw_path)
             return
         if not better:
+            log.debug("%s: %s: %s characters, no more than it had, so it keeps those", self.label, url, f"{len(text):,}")
             return
         meta = {
             "url": url,

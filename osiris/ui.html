@@ -112,7 +112,15 @@ th { text-align: right; font-weight: 500; color: var(--muted); font-size: 13.5px
 td { text-align: right; padding: 1px 0 1px 13px; border-top: 1px solid var(--line); }
 th:first-child, td:first-child { text-align: left; padding-left: 0; }
 td.zero { color: var(--line-strong); }
-#log { background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; font: 10px/1.35 var(--mono); padding: 5px 8px; height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#log, #detail { background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; font: 10px/1.35 var(--mono); padding: 5px 8px; height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#detail { height: 340px; }
+#detail-box { margin-top: 6px; padding-top: 0; border-top: 0; }
+#detail-box summary { font-size: 11px; font-weight: 400; color: var(--muted); }
+.detail-bar { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+.detail-bar input { flex: 1; min-width: 0; font-size: 12px; }
+#detail .debug { color: var(--muted); }
+#detail .warn { color: var(--warn); }
+#detail .bad { color: var(--bad); }
 .status-line { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
 .pill { font-size: 13px; padding: 1px 8px; border-radius: 10px; background: var(--sunk); color: var(--muted); white-space: nowrap; }
 .pill.good { background: var(--good-soft); color: var(--good); }
@@ -344,6 +352,7 @@ const HELP = {
   scry_arxiv: "For papers with only their summary so far, take the full text from Scry if it has it, and don't ask arXiv for those. Far faster, but Scry's copy drops formulas and is about a quarter shorter. Your paper IDs are sent to Scry. Papers Scry doesn't have still come from arXiv.",
   scry_arxiv_dollars: "Scry charges for the data it sends beyond a free allowance. Once a run has spent this much on papers, the rest wait for the next run.",
   log_font_px: "How big the text in the log is.",
+  "detail-log": "Everything osiris does, as it happens: every web request with its answer, size and time, every Scry query, every document saved or failed and why, each fallback tried on a link, retries and waits, sites skipped, full error tracebacks, and what you do on this page, with the lines of the log above among them. Only fetched while it's open. Each job's detailed log is also saved in the logs folder of the output folder, which keeps the 20 newest.",
   "llm-summary": "DeepSeek's deepseek-flash reads detailed counts of what's waiting, failed, thin and skipped, your settings and the end of this log, and writes a short summary of the main issues and what to do about them here. It works before, during or after a run, and the × next to it cancels a summary you're waiting for. DeepSeek gets the counts, sites, reasons and some example links, but no document's text. It takes about a minute, costs 1 or 2 cents, and needs DEEPSEEK_API_KEY in .env.",
   refetch_arxiv_pdfs: "For papers whose full text came from a PDF, look at arXiv's web version again. It's cleaner, so it replaces the PDF text unless it's less than half as long. Each paper is only looked at again until its web version has really been read, so it's safe to leave on.",
   pdf_at_once: "How many PDFs from the web can be downloading or waiting to be read at once. It starts at twice your processor cores. Lower it if your disk is nearly full.",
@@ -564,6 +573,7 @@ function renderArchive() {
             e.target.value = px;
             setOption("log_font_px", px);
             $("#log").style.fontSize = px + "px";
+            $("#detail").style.fontSize = px + "px";
           }}), "px"),
       ),
       h("div", {id: "run-progress", hidden: true}, h("div", {class: "bar"}, h("i", {id: "run-bar"})), h("p", {class: "progress-text", id: "run-text"})),
@@ -573,7 +583,8 @@ function renderArchive() {
         onclick: guarded(() => api("/api/llm-summary", {}).then(tick))}, "LLM summary of current status and issues"),
         h("span", {id: "llm-busy", hidden: true}, h("span", {class: "spinner", role: "status", "aria-label": "Waiting for the LLM summary"}),
           h("button", {class: "btn link", id: "llm-cancel", title: "Cancel the LLM summary", "aria-label": "Cancel the LLM summary",
-            onclick: guarded(() => api("/api/llm-summary/cancel", {}).then(tick))}, "\u00d7")))),
+            onclick: guarded(() => api("/api/llm-summary/cancel", {}).then(tick))}, "\u00d7"))),
+      Detail.box()),
     Cleanup.card(),
     Failures.card(),
     h("div", {class: "card"}, h("h2", {}, "By source"), h("p", {class: "hint", style: "margin-bottom:4px"}, "Choose a row, or a number in it, to see the links."), h("div", {id: "lanes"})),
@@ -800,6 +811,7 @@ function renderState(s) {
        : [`${fmt(ix.documents)} documents in the `, term("search index", help("index")), "."]));
   renderProgress(s.job);
   if ($("#llm-summary")) { $("#llm-summary").disabled = !!s.llm_busy; $("#llm-busy").hidden = !s.llm_busy; }
+  if (s.job.detail) Detail.add(s.job.detail);
 
   const j = s.job;
   if (jobKey !== j.started || j.count < logSeen) {  // another job, or its log started over: show it from its start
@@ -894,6 +906,51 @@ function duration(sec) {
   return hours >= 48 ? Math.round(hours / 24) + " days" : `${hours} h ${min} min`;
 }
 
+// The detailed log: every line the server has kept, fetched only while it's open, with a filter.
+const Detail = {
+  KEEP: 20000, lines: [], seen: -1, filter: "", timer: null,
+  box() {
+    this.filter = "";
+    return h("details", {id: "detail-box", ontoggle: e => { if (e.target.open) { this.render(); tick(); } }},
+      h("summary", {title: help("detail-log")}, "Detailed log"),
+      h("div", {class: "detail-bar"},
+        h("input", {type: "search", placeholder: "Show only lines containing…", "aria-label": "Show only lines containing", oninput: e => {
+          clearTimeout(this.timer);
+          this.timer = setTimeout(() => { this.filter = e.target.value.trim().toLowerCase(); this.render(); }, 200);
+        }})),
+      h("div", {id: "detail", tabindex: 0, "aria-label": "Detailed log", style: `font-size:${config.options.log_font_px}px`}));
+  },
+  query() { return $("#detail-box")?.open ? `&detail=${Math.max(this.seen, 0)}` : ""; },
+  node(line) {
+    const level = (/^\d\d:\d\d:\d\d (\w+) /.exec(line) || [])[1];
+    const cls = level === "DEBUG" ? "debug" : level === "WARNING" ? "warn" : level === "ERROR" || level === "CRITICAL" ? "bad" : "";
+    if (!cls) return document.createTextNode(line + "\n");
+    return h("span", {class: cls}, line + "\n");
+  },
+  shows(line) { return !this.filter || line.toLowerCase().includes(this.filter); },
+  add(d) {
+    if (d.count < this.seen) { this.lines = []; this.seen = 0; }  // the page server started again
+    const fresh = [...(this.seen > 0 && d.since > this.seen ? [`… ${fmt(d.since - this.seen)} lines too old to show`] : []), ...d.lines];
+    this.seen = d.count;
+    if (!fresh.length) return;
+    this.lines.push(...fresh);
+    if (this.lines.length > this.KEEP * 1.1) { this.lines = this.lines.slice(-this.KEEP); this.render(); return; }
+    const box = $("#detail"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+    const frag = document.createDocumentFragment();
+    for (const line of fresh) if (this.shows(line)) frag.append(this.node(line));
+    box.append(frag);
+    if (atEnd) box.scrollTop = box.scrollHeight;
+  },
+  render() {
+    const box = $("#detail");
+    if (!box) return;
+    const frag = document.createDocumentFragment();
+    for (const line of this.lines) if (this.shows(line)) frag.append(this.node(line));
+    box.replaceChildren(frag);
+    box.scrollTop = box.scrollHeight;
+  },
+};
+
 // One request at a time, each asking for the lines after the last one shown. Sent side by side, while the
 // server is slow to answer, they brought the same lines back twice and out of order.
 let ticking = Promise.resolve(), tickWaiting = false;
@@ -902,7 +959,7 @@ function tick() {
   tickWaiting = true;
   ticking = ticking.then(async () => {
     tickWaiting = false;
-    try { renderState(await api(`/api/state?since=${logSeen}&failures=${Failures.version}`)); } catch (e) { /* the next tick retries */ }
+    try { renderState(await api(`/api/state?since=${logSeen}&failures=${Failures.version}${Detail.query()}`)); } catch (e) { /* the next tick retries */ }
   });
   return ticking;
 }

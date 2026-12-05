@@ -31,6 +31,7 @@ import aiohttp
 from . import extract
 from .scry import ScryClient, ScryError, load_key, sql_list
 from .store import Store
+from .verbose import http
 
 log = logging.getLogger(__name__)
 
@@ -127,8 +128,10 @@ def _oembed(video_id: str) -> dict:
     url = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(f"https://youtu.be/{video_id}", safe="")
     try:
         with urllib.request.urlopen(url, timeout=TIMEOUT) as resp:
+            http.debug("GET %s → %d", url, resp.status)
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
+        http.debug("GET %s → %d", url, e.code)
         if e.code == 429:  # the first sign of a block can be here
             raise Blocked("http_429") from e
         return {}

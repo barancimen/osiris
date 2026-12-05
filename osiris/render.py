@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from .cookies import BrowserCookie, for_playwright
 from .generic import Fetched
+from .verbose import http, safe_url
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +88,14 @@ class RenderClient:
         return True
 
     async def fetch(self, url: str) -> Fetched:
+        started = time.monotonic()
+        f = await self._fetch(url)
+        http.debug("GET %s in the headless browser → %s in %.1f s", safe_url(url),
+                   f.error or f"{f.status}" + (f", ended at {safe_url(f.final_url)}" if f.final_url and f.final_url != url else ""),
+                   time.monotonic() - started)
+        return f
+
+    async def _fetch(self, url: str) -> Fetched:
         from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
         await self.start()

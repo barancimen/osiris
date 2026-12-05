@@ -27,7 +27,8 @@ from urllib.parse import quote, urlsplit
 
 from aiohttp import web
 
-from . import accounts, chats, cleanup, cookies, fixes, llm_summary, review, search, singlefile, substack, tuning, tweetdb, twitter
+from . import (accounts, chats, cleanup, cookies, fixes, llm_summary, review, search, singlefile, substack, tuning, tweetdb, twitter,
+               verbose)
 from .github import load_token
 from .localfile import candidate_paths
 from .report import RunReport
@@ -61,6 +62,9 @@ HOSTNAME = re.compile(r"^[a-z0-9.-]+$")
 HOST_PATTERN = re.compile(r"[a-z0-9.*?-]+")
 ADDRESS_EVERY = 20  # log lines in the terminal between reminders of the page's address
 STAMPED = re.compile(r"\d\d:\d\d:\d\d ")  # how `osiris` log lines start, so the page doesn't add a second time
+DETAIL_LINES = 20_000  # lines of the detailed log the page server keeps
+DETAIL_FILES = 20  # jobs' detailed logs kept in <out>/logs
+LOGS_DIR = "logs"
 LINK_LIST = "more.txt"  # the one list of links extract_urls.py reads in a tab-backup folder
 TEXT_TYPES = {".txt", ".md", ".markdown", ".rst", ".tex", ".org"}
 HTML_TYPES = {".html", ".htm", ".xhtml"}
@@ -97,6 +101,11 @@ class Job:
         self.name = self.step = ""
         self.lines: deque[str] = deque(maxlen=3000)
         self.count = 0  # lines ever written, so the page only asks for what's new
+        # the detailed log: every line above and the detailed ones, kept across jobs, and each job's in a file
+        self.detail: deque[str] = deque(maxlen=DETAIL_LINES)
+        self.detail_count = 0
+        self.detail_file = None
+        self.detail_lock = threading.Lock()  # the page server's own lines can come from threads
         self.state = "idle"  # idle | running | stopping | done | stopped | failed
         self.started = self.finished = None
         self.env_extra: dict[str, str | None] = {}
@@ -128,14 +137,54 @@ class Job:
     def log(self, line: str) -> None:
         line = line.rstrip()
         line = line if not line or STAMPED.match(line) else f"{time.strftime('%H:%M:%S')} {line}"
+        self.log_detail(line)
+        if verbose.DETAIL.match(line):
+            return
         if REFRESH_FINISHED in line:  # its marks are cleared now, so the manifest can't tell
             self.refreshed.update(lane for lane in REFRESH_LANES["both"] if f"{lane}: {REFRESH_FINISHED}" in line)
         self.lines.append(line)
         self.count += 1
         self.on_line(line)
 
+    def log_detail(self, line: str) -> None:
+        """A line for the detailed log only, or the detailed copy of one in the log."""
+        with self.detail_lock:
+            self.detail.append(line)
+            self.detail_count += 1
+            if self.detail_file:
+                try:
+                    self.detail_file.write(line + "\n")
+                except (OSError, ValueError):  # a full disk mustn't stop the job
+                    self.detail_file = None
+
+    def detail_since(self, since: int) -> dict:
+        with self.detail_lock:
+            count, lines = self.detail_count, list(self.detail)
+        new = min(max(count - since, 0), len(lines))
+        return {"since": count - new, "count": count, "lines": lines[-new:] if new else []}
+
+    def _open_detail_file(self, name: str) -> None:
+        folder = self.out / LOGS_DIR
+        try:
+            folder.mkdir(exist_ok=True)
+            for old in sorted(folder.glob("*.log"))[:-(DETAIL_FILES - 1)]:
+                old.unlink()
+            path = folder / f"{time.strftime('%Y-%m-%d %H%M%S')} {re.sub(r'[^A-Za-z0-9-]+', '-', name).strip('-')}.log"
+            with self.detail_lock:
+                self.detail_file = path.open("a", encoding="utf-8", buffering=1)
+        except OSError as e:
+            log.warning("the detailed log couldn't be written to %s: %s", folder, e)
+
+    def _close_detail_file(self) -> None:
+        with self.detail_lock:
+            f, self.detail_file = self.detail_file, None
+        if f:
+            f.close()
+
     def start(self, name: str, flow, env: dict[str, str | None] | None = None, keep_log: bool = False) -> None:
         """`keep_log`: carry on the log of the job before, for one that follows on from it by itself."""
+        self._close_detail_file()
+        self._open_detail_file(name)
         self.name, self.step, self.state = name, "", "running"
         self.plan = None
         self.refreshed = set()
@@ -161,6 +210,7 @@ class Job:
         finally:
             self.finished = time.time()
             self.proc = None
+            self._close_detail_file()  # before on_change, which can start a job that follows on from this one
             self.on_change()
 
     async def run(self, label: str, argv: list[str], check: bool = True) -> list[str]:
@@ -169,7 +219,7 @@ class Job:
             raise _StepFailed("stopped")
         self.step = label
         self.log(f"--- {label}")
-        env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", verbose.ENV: "1"}
         for key, value in self.env_extra.items():
             if value is None:
                 env.pop(key, None)
@@ -183,7 +233,8 @@ class Job:
         output = []
         async for raw in self.proc.stdout:
             line = raw.decode("utf-8", "replace").rstrip()
-            output.append(line)
+            if not verbose.DETAIL.match(line):
+                output.append(line)
             self.log(line)
         code = await self.proc.wait()
         if self.state == "stopping":
@@ -414,6 +465,39 @@ async def guard(request: web.Request, handler):
     return await handler(request)
 
 
+@web.middleware
+async def log_actions(request: web.Request, handler):
+    """What you do on the page, in the detailed log: every POST, which is every change asked for."""
+    if request.method != "POST":
+        return await handler(request)
+    started = time.monotonic()
+    body = " ".join((await request.text()).split())
+    body = f" {body[:300]}{'…' if len(body) > 300 else ''}" if body not in ("", "{}") else ""
+    try:
+        response = await handler(request)
+    except web.HTTPException as e:
+        log.debug("page: %s%s → %d in %.1f s", request.path, body, e.status, time.monotonic() - started)
+        raise
+    log.debug("page: %s%s → %d in %.1f s", request.path, body, response.status, time.monotonic() - started)
+    return response
+
+
+class DetailHandler(logging.Handler):
+    """The page server's own log records, debug ones included, into the detailed log."""
+
+    def __init__(self, job: Job):
+        super().__init__(logging.DEBUG)
+        self.job = job
+        self.setFormatter(verbose.Formatter(verbose.FORMAT, verbose.DATEFMT))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            for line in self.format(record).splitlines():
+                self.job.log_detail(line)
+        except Exception:
+            self.handleError(record)
+
+
 async def index(_: web.Request) -> web.StreamResponse:
     return web.FileResponse(PAGE, headers={
         "Content-Type": "text/html; charset=utf-8",
@@ -583,6 +667,7 @@ async def state(request: web.Request) -> web.Response:
         "review": counts,
         "job": {"name": job.name, "step": job.step, "state": job.state, "active": job.active, "count": job.count,
                 "since": since, "lines": lines, "started": job.started, "finished": job.finished,
+                "detail": job.detail_since(int(request.query["detail"])) if "detail" in request.query else None,
                 "progress": _job_progress(job, out, table) if job.active and job.plan else None},
         "failures": None if request.query.get("failures") == str(failures.version) else {**(failures.summary or {}), "version": failures.version, "ready": failures.summary is not None},
         "index": app["index"].status() if app["index"] else None,
@@ -1720,7 +1805,7 @@ async def _stop_job_on_exit(app: web.Application) -> None:
 
 def make_app(out: str | os.PathLike, search_index: bool = False) -> web.Application:
     out = Path(out).resolve()
-    app = web.Application(middlewares=[guard], client_max_size=2**20)
+    app = web.Application(middlewares=[guard, log_actions], client_max_size=2**20)
     app["out"] = out
     app["store"] = Store(out)  # creates and upgrades the manifest, so the read-only connections can open it
     app["job"] = Job(out)
@@ -1795,10 +1880,20 @@ def terminal_log(address: str):
     return write
 
 
+def collect_details(app: web.Application) -> None:
+    """The page server's own doings go to the detailed log, and only its usual lines to its terminal."""
+    for handler in logging.getLogger().handlers:
+        handler.setLevel(max(handler.level, logging.INFO))
+    logging.getLogger("osiris").addHandler(DetailHandler(app["job"]))
+    logging.getLogger("osiris").setLevel(logging.DEBUG)
+    verbose.hook_requests()
+
+
 def serve(out: str | os.PathLike, port: int, search_index: bool = False) -> None:
     app = make_app(out, search_index)
     address = f"http://127.0.0.1:{port}/"
     app["job"].on_line = terminal_log(address)
+    collect_details(app)
 
     def terminal_closed() -> None:
         raise web.GracefulExit()

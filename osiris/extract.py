@@ -8,6 +8,7 @@ import logging
 import re
 import resource
 import signal
+import time
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
@@ -203,6 +204,17 @@ class WorkerPool:
             old.shutdown(wait=False, cancel_futures=cancel)
 
     async def run(self, fn, *args) -> dict:
+        if not log.isEnabledFor(logging.DEBUG):
+            return await self._run(fn, *args)
+        started = time.monotonic()
+        res = await self._run(fn, *args)
+        what = " ".join(str(a) for a in args if isinstance(a, (str, int)) and not isinstance(a, bool))
+        size = next((f", {len(a):,} bytes" for a in args if isinstance(a, (bytes, bytearray))), "")
+        outcome = res.get("error") or f"{len(res.get('text') or ''):,} characters"
+        log.debug("extract: %s %s%s → %s in %.1f s", fn.__name__, what, size, outcome, time.monotonic() - started)
+        return res
+
+    async def _run(self, fn, *args) -> dict:
         loop = asyncio.get_running_loop()
         if self.submitted >= RECYCLE_AFTER * self.workers:
             self._replace(self.executor, cancel=False)  # in-flight tasks still finish

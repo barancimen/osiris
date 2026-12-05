@@ -12,11 +12,16 @@ back on stdout, so nothing is written anywhere.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 SUFFIXES = {".djvu", ".djv"}
 TOOLS = ("djvused", "djvutxt", "ddjvu")
@@ -45,7 +50,10 @@ def missing() -> bool:
 
 
 def _run(args: list[str], timeout: float) -> bytes:
+    started = time.monotonic()
     done = subprocess.run(args, capture_output=True, timeout=timeout, env=UTF8, stdin=subprocess.DEVNULL)
+    log.debug("djvu: %s → exit %d, %s bytes in %.1f s", shlex.join(args), done.returncode, f"{len(done.stdout):,}",
+              time.monotonic() - started)
     if done.returncode:
         raise DjvuError(done.stderr.decode("utf-8", "replace").strip()[-200:])
     return done.stdout
