@@ -87,6 +87,7 @@ DEFAULT_CONFIG = {
                 "twitterapi_dollars": accounts.API_DOLLARS, "advanced_open": True, "picker_dirs": {},
                 "host_limits": [{"pattern": BUILT_IN_HOST_LIMIT, "at_once": 1, "seconds": 20}], "scholar_pace_updated": True,
                 **tuning.FLAG_DEFAULTS, **{knob.option: knob.default for knob in tuning.KNOBS},
+                "session_buddy_sessions": True, "session_buddy_history": False,  # what is read from Session Buddy files
                 "retry_hosts": []},  # sites whose failed URLs the next archive run tries again
 }
 
@@ -819,6 +820,11 @@ async def browse(request: web.Request) -> web.Response:
                               "folders": sorted(folders, key=str.lower), "files": files, "file_names": sorted(names, key=str.lower)})
 
 
+def _session_buddy_parts(options: dict) -> list[str]:
+    """What an archive run reads from Session Buddy files, as `extract_urls.py --session-buddy` takes it."""
+    return [part for part in ("sessions", "history") if options.get(f"session_buddy_{part}", part == "sessions")]
+
+
 def _files(n: int, kind: str) -> str:
     return f"{n:,} {kind} file{'' if n == 1 else 's'}"
 
@@ -1055,7 +1061,7 @@ async def start_archive(request: web.Request) -> web.Response:
                         [sys.executable, str(REPO_DIR / "extract_urls.py"), "--input-dir",
                          str(Path(folder).expanduser()), "--output", str(part),
                          "--manifest", str(out / "manifest.sqlite"), "--hashes-out", str(read_files),
-                         "--folders-out", str(folders_file)])
+                         "--folders-out", str(folders_file), "--session-buddy", *_session_buddy_parts(options)])
             with open(url_file, "a", encoding="utf-8") as f:
                 f.write(part.read_text(encoding="utf-8"))
             part.unlink(missing_ok=True)

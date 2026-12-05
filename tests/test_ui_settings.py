@@ -39,6 +39,18 @@ def test_settings_changed_one_at_a_time_all_survive_a_restart(tmp_path: Path):
     assert config["options"]["cookies"] == "/x/cookies.txt" and config["local"] == ["/books"]
 
 
+def test_only_sessions_are_read_from_session_buddy_files_until_history_is_ticked(tmp_path: Path):
+    assert ui._session_buddy_parts(ui.load_config(tmp_path)["options"]) == ["sessions"]
+    assert ui._session_buddy_parts({}) == ["sessions"]  # settings saved before there was a choice
+
+    async def tick(client, _):
+        assert (await client.post("/api/config", json={"options": {"session_buddy_history": True}})).status == 200
+
+    with_page(tmp_path, tick)
+    assert ui._session_buddy_parts(ui.load_config(tmp_path)["options"]) == ["sessions", "history"]
+    assert ui._session_buddy_parts(options(session_buddy_sessions=False)) == []
+
+
 def test_scry_for_arxiv_is_opt_in_and_capped():
     assert "--scry-arxiv" not in ui._run_args(options(), Path("urls"))
     args = ui._run_args(options(scry_arxiv=True, scry_arxiv_dollars=2.5), Path("urls"))

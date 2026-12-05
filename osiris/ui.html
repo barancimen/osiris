@@ -55,6 +55,8 @@ main { flex: 1; min-height: 0; overflow: hidden; }
 .source-head { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
 .source-head h3 { font-size: 14.5px; font-weight: 600; }
 .source-head p { color: var(--muted); font-size: 13.5px; }
+.source .ticks { align-items: center; gap: 1px 14px; padding-top: 2px; font-size: 14px; }
+.source .ticks > span { color: var(--muted); font-size: 13.5px; }
 .folder { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; padding: 3px 0 0; font-size: 14px; }
 .folder code { font: 13.5px var(--mono); overflow-wrap: anywhere; }
 .folder .note { color: var(--muted); font-size: 13.5px; order: 3; flex-basis: 100%; }
@@ -311,6 +313,8 @@ const HELP = {
   ocr: "Some PDFs are just pictures of pages, with no text inside. This reads the words off the pictures (that's OCR). It's slow, so it runs after everything else.",
   ocr_lang: "The languages your scanned PDFs are in, joined with +, like eng+tur. Each language needs its Tesseract language pack installed.",
   refresh: "Read PDFs you've already saved once more, in case they come out better now. A document is only replaced if the new copy has more text.",
+  session_buddy_sessions: "The windows and tabs you saved in Session Buddy, which it calls collections. Its backups and its exports both have them.",
+  session_buddy_history: "The snapshots Session Buddy takes by itself of the windows you have open, which only its backups have. Ticking this adds the pages you had open but never saved in a session. Unticking it only stops new links from being added, and the ones already taken from history stay in the archive.",
   retry_failed: "Give every link that failed before another try. Without this, failed links are left alone.",
   review_after: "When archiving is done, check for garbled text right away.",
   advanced: "Finer control over how a run behaves. The numbers already filled in are the defaults.",
@@ -595,11 +599,14 @@ function renderArchive() {
 }
 
 function renderSources() {
+  const check = (name, label) => h("label", {class: "opt", title: help(name)}, h("input", {type: "checkbox", checked: !!config.options[name], onchange: e => setOption(name, e.target.checked)}), label);
   return h("div", {class: "card", id: "sources"}, h("h2", {}, "1. What to archive"),
     SOURCES.map(s => h("div", {class: "source"},
       h("div", {class: "source-head"},
         h("div", {}, h("h3", {}, term(s.title, s.hover)), h("p", {}, s.text)),
         h("button", {class: "btn", title: help("add-folder"), onclick: () => Picker.open({title: "Add a folder to " + s.title, kind: s.key, start: config.options.picker_dirs[s.key] || "", onPick: path => addFolder(s.key, path)})}, "Add folder")),
+      s.key === "backups" && h("div", {class: "ticks", role: "group", "aria-label": "What to read from Session Buddy files"},
+        h("span", {}, "From Session Buddy files, read"), check("session_buddy_sessions", "Sessions"), check("session_buddy_history", "History")),
       config[s.key].map(p => h("div", {class: "folder"},
         h("code", {}, p),
         h("span", {class: "note", id: scanId(s.key, p)}, scans[s.key + p]?.summary ?? "Checking…"),

@@ -18,17 +18,24 @@ from osiris.dedup import keep, dedup_key, unwrap  # noqa: E402  (shared with the
 # Only explicitly saved links: bookmarks + Session Buddy + a hand-written more.txt list, web pages and local
 # files (file://). htu_*.tsv (browser history) and twitter-Following-*.json are excluded.
 
+# What a Session Buddy file holds. Sessions are the windows and tabs you saved, which Session Buddy
+# calls collections: its backups and its exports both have them. History is the snapshots it takes
+# by itself of the windows you have open, which only backups have. A snapshot lists every open tab,
+# so history repeats most tabs many times and adds the pages that were open but never saved.
+SESSION_BUDDY_PARTS = ('sessions', 'history')
+
 def extract_bookmarks(path):
     """(URL, the path of the folders it's in, or '' if it's in none) for each bookmark."""
     return [(u, path_of(folders)) for u, folders in read_export(path)]
 
-def extract_session_buddy(path):
+def extract_session_buddy(path, parts=('sessions',)):
+    """The links of a Session Buddy backup or export, from the parts asked for (SESSION_BUDDY_PARTS)."""
     urls = []
     with open(path, encoding='utf-8', errors='replace') as f:
         data = json.load(f)
     if not isinstance(data, dict):
         return urls
-    for col in (data.get('collections') or []):
+    for col in (data.get('collections') or []) if 'sessions' in parts else []:
         if not isinstance(col, dict):
             continue
         for folder in (col.get('folders') or []):
@@ -37,7 +44,7 @@ def extract_session_buddy(path):
             for link in (folder.get('links') or []):
                 if isinstance(link, dict) and link.get('url'):
                     urls.append(link['url'].strip())
-    for h in (data.get('history') or []):
+    for h in (data.get('history') or []) if 'history' in parts else []:
         if not isinstance(h, dict):
             continue
         for win in (h.get('windows') or []):
@@ -120,17 +127,25 @@ def main():
     ap.add_argument('--manifest', help='skip backup files whose URLs this manifest already has')
     ap.add_argument('--hashes-out', help='add the files read here, for `osiris run --mark-inputs`')
     ap.add_argument('--folders-out', help='add the folders of the bookmarks read here, for `osiris run --bookmark-folders`')
+    ap.add_argument('--session-buddy', nargs='*', choices=SESSION_BUDDY_PARTS, default=['sessions'], metavar='PART',
+                    help='what to read from Session Buddy files: sessions (the ones you saved, which it calls collections), '
+                         'history (its own snapshots of your open windows, in backups only), both, or with nothing after '
+                         'it, neither (default: sessions)')
     args = ap.parse_args()
 
     d = args.input_dir
     refuse_to_overwrite(args.output, d)
+    parts = [part for part in SESSION_BUDDY_PARTS if part in args.session_buddy]
+    session_buddy = sorted(glob.glob(os.path.join(d, 'session-buddy-*.json')))
     files = []
     files += sorted(glob.glob(os.path.join(d, 'bookmarks_*.html')))
-    files += sorted(glob.glob(os.path.join(d, 'session-buddy-*.json')))
+    files += session_buddy if parts else []
     if os.path.isfile(os.path.join(d, LINK_LIST)):
         files.append(os.path.join(d, LINK_LIST))
-    if not files:
+    if not files and not session_buddy:
         sys.exit(f'no bookmarks_*.html, session-buddy-*.json or {LINK_LIST} in {d}')
+    # A Session Buddy file counts as read only for the parts read from it: ask for another part and it's read again.
+    asked = ('session-buddy ' + ' '.join(parts)).encode()
 
     seen = set()
     ordered = []  # first-seen original spelling of each page
@@ -143,7 +158,7 @@ def main():
     for path in files:
         name = os.path.basename(path)
         if args.manifest:
-            key = file_key(path, rules)
+            key = file_key(path, rules + asked if path in session_buddy else rules)
             if key in known:
                 unchanged += 1
                 continue
@@ -156,7 +171,7 @@ def main():
         elif name == LINK_LIST:
             urls = extract_text(path)
         else:
-            urls = extract_session_buddy(path)
+            urls = extract_session_buddy(path, parts)
         filtered = added = 0
         for u in urls:
             if u not in keys:
@@ -175,6 +190,14 @@ def main():
         print(f'{name}: {len(urls)} total, {filtered} filtered, '
               f'{added} new, running unique {len(seen)}', file=sys.stderr)
 
+    if session_buddy:
+        were = {'sessions': 'sessions were', 'history': 'history was'}
+        left_out = [part for part in SESSION_BUDDY_PARTS if part not in parts]
+        n = len(session_buddy)
+        print(f'From Session Buddy files, {were[parts[0]]} read and {were[left_out[0]]} left out.' if parts and left_out
+              else 'From Session Buddy files, sessions and history were read.' if parts
+              else f'{n} Session Buddy file{" was" if n == 1 else "s were"} left out, since neither sessions nor history '
+                   'is asked for.', file=sys.stderr)
     out = args.output
     with open(out, 'w', encoding='utf-8') as f:
         f.write('\n'.join(ordered) + '\n')

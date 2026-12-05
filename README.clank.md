@@ -261,11 +261,19 @@ find ~/local_files -type f ! -iname '*.html' ! -iname '*.htm' -print0 | python3 
 
 Web pages are imported as [saved pages](#saved-pages) rather than listed, so a page saved with SingleFile is filed under the address it came from.
 
-`extract_urls.py` rewrites `all_urls.md` each time, so run it first. It reads `bookmarks_*.html`, `session-buddy-*.json` and `more.txt` directly in the folder, not in subfolders, and skips other `.txt` files. `more.txt` is a list you write yourself: one link per line, where only the first word of a line counts and a link without `https://`, such as `example.com/page`, gets it added. Editing a backup file makes the next run read it again, adding only the links that are new. It keeps web pages and `file://` links, and drops Google except Scholar, Gmail, local servers and browser-internal links such as `chrome://` and `about:`. Google's redirect links are replaced by the page they lead to: Scholar's result links (`scholar.google.com/scholar_url?url=…`) and search results (`google.com/url?q=…`), so osiris fetches the paper or page without asking Google. osiris does the same for any such link it's given directly.
+`extract_urls.py` rewrites `all_urls.md` each time, so run it first. It reads `bookmarks_*.html`, `session-buddy-*.json` and `more.txt` directly in the folder, not in subfolders, and skips other `.txt` files. From Session Buddy files it reads only the sessions you saved, unless you [ask for history too](#session-buddy-files). `more.txt` is a list you write yourself: one link per line, where only the first word of a line counts and a link without `https://`, such as `example.com/page`, gets it added. Editing a backup file makes the next run read it again, adding only the links that are new. It keeps web pages and `file://` links, and drops Google except Scholar, Gmail, local servers and browser-internal links such as `chrome://` and `about:`. Google's redirect links are replaced by the page they lead to: Scholar's result links (`scholar.google.com/scholar_url?url=…`) and search results (`google.com/url?q=…`), so osiris fetches the paper or page without asking Google. osiris does the same for any such link it's given directly.
 
 - **Failed URLs:** each gets every fallback pass once and is then left alone until you use `--retry-failed` or `--retry-host`. A pass that couldn't run doesn't count: if the headless browser isn't installed, that pass is skipped with one error and its links wait for a later run.
 - **Routing changes:** every run applies the current routing rules to URLs that aren't archived yet.
 - **Moving to another machine:** copy `data/` with the repo, but not `.venv`, after the run has stopped.
+
+### Session Buddy files
+
+Session Buddy's files hold two kinds of links. Sessions are the windows and tabs you saved, which Session Buddy calls collections. Its backups (`session-buddy-backup-*.json`) and its exports (`session-buddy-export-*.json`) both have them. History is the snapshots Session Buddy takes by itself of the windows you have open, so it adds the pages you had open but never saved. Only backups have it.
+
+Only sessions are read unless you ask for history. On the page, **Sessions** and **History** under Tab backups choose what an archive run reads. From the command line, `extract_urls.py --session-buddy sessions history` reads both, `--session-buddy history` reads only history, and `--session-buddy` with nothing after it leaves Session Buddy files out.
+
+A Session Buddy file counts as read for the parts that were read from it. If you tick History later, the next run reads your backups again and adds the links that are new. Unticking a box only stops new links from being added. Links already in the archive stay, and the ones still waiting are still fetched.
 
 ### Bookmark folders
 
