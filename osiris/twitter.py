@@ -53,6 +53,10 @@ SCRY_COLUMNS = SCRY_FACTS + "".join(f", {found} AS {name}" for name, found in SC
 SCRY_PIECE = 6000  # characters of one long text asked for at once: under 35 KB in any script
 
 
+class _BatchServiceDiscontinued(aiohttp.ClientError):
+    """The saved-link endpoint is gone for every batch, not just this one."""
+
+
 async def _api_get(session: aiohttp.ClientSession, path: str, params: dict) -> dict:
     """Single API call with retries on 429/5xx/network errors."""
     last_exc: Exception | None = None
@@ -62,6 +66,13 @@ async def _api_get(session: aiohttp.ClientSession, path: str, params: dict) -> d
                 if resp.status == 429 or resp.status >= 500:
                     last_exc = aiohttp.ClientResponseError(resp.request_info, resp.history, status=resp.status)
                 else:
+                    if resp.status == 410 and path == "/twitter/tweets":
+                        try:
+                            error = await resp.json(content_type=None)
+                        except ValueError:
+                            error = None
+                        if isinstance(error, dict) and error.get("code") == "service_discontinued":
+                            raise _BatchServiceDiscontinued
                     resp.raise_for_status()
                     return await resp.json(content_type=None)
         except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
@@ -297,8 +308,8 @@ async def scry_names(client: ScryClient, author_ids: list[str]) -> dict[str, tup
         f" GROUP BY author_id LIMIT {len(author_ids)}", max_seconds=120)} if author_ids else {}
 
 
-async def _from_twitterapi(api_key: str, ids: list[str]) -> tuple[dict[str, dict], set[str]]:
-    """(tweets found, ids whose batch failed and so stay unresolved)."""
+async def _from_twitterapi(api_key: str, ids: list[str]) -> tuple[dict[str, dict], set[str], bool]:
+    """(tweets found, ids to leave pending, whether to stop asking for this run)."""
     found, unresolved = {}, set()
     timeout = aiohttp.ClientTimeout(total=60)
     async with aiohttp.ClientSession(headers={"X-API-Key": api_key}, timeout=timeout) as session:
@@ -306,6 +317,10 @@ async def _from_twitterapi(api_key: str, ids: list[str]) -> tuple[dict[str, dict
             batch = ids[i : i + BATCH]
             try:
                 data = await _api_get(session, "/twitter/tweets", {"tweet_ids": ",".join(batch)})
+            except _BatchServiceDiscontinued:
+                log.warning("twitter: twitterapi.io shut down, leaving the remaining lookups pending")
+                unresolved.update(ids[i:])
+                return found, unresolved, True
             except Exception as e:
                 log.error("twitter: twitterapi.io batch %d failed, left pending: %s", i // BATCH, e)
                 unresolved.update(batch)
@@ -313,7 +328,7 @@ async def _from_twitterapi(api_key: str, ids: list[str]) -> tuple[dict[str, dict
             for t in data.get("tweets") or []:
                 found[str(t.get("id"))] = t
             await asyncio.sleep(PAGE_DELAY)
-    return found, unresolved
+    return found, unresolved, False
 
 
 async def run_twitter(store: Store, use_scry: bool = True, accounts: Iterable[str] = (),
@@ -340,6 +355,7 @@ async def run_twitter(store: Store, use_scry: bool = True, accounts: Iterable[st
 
 async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api_key: str | None) -> None:
     asked = in_scry = waiting = 0
+    discontinued = False
     for start in range(0, len(ids), SLICE):
         part = ids[start : start + SLICE]
         if not api_key and (scry is None or scry.spent):
@@ -359,9 +375,11 @@ async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api_ke
                 scry = None  # for the rest of the run
         missing = [tid for tid in part if tid not in found]
         unresolved: set[str] = set()
-        if missing and api_key:
+        if discontinued:
+            unresolved.update(missing)  # still save what Scry found in this slice
+        elif missing and api_key:
             log.info("twitter: looking up %d tweets on twitterapi.io (%d calls)", len(missing), -(-len(missing) // BATCH))
-            tweets, unresolved = await _from_twitterapi(api_key, missing)
+            tweets, unresolved, discontinued = await _from_twitterapi(api_key, missing)
             found.update((tid, (t, "twitterapi")) for tid, t in tweets.items())
         for tid in part:
             if tid in found:
