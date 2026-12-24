@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS twitter_accounts (  -- accounts whose every tweet is 
     api_low    INTEGER,  -- GetXAPI: the newest tweet on the last page it read, so everything above that is taken
     old_below  INTEGER,  -- GetXAPI: tweets from this id down are still to be searched for; NULL when there are none
     old_above  INTEGER,  -- GetXAPI: and the search can stop at this id, which an earlier walk began at
+    old_found  INTEGER,  -- GetXAPI: 1 if the search itself gave the tweet just above old_below, so it should find it again
     scry_after INTEGER,  -- Scry: every tweet it has up to this id has been taken
     scry_count INTEGER   -- Scry: how many tweets it had up to there, to notice older ones turning up later
 );
@@ -140,7 +141,7 @@ MIGRATIONS = {"dedup_key": "ALTER TABLE urls ADD COLUMN dedup_key TEXT",
               "raw_path": "ALTER TABLE urls ADD COLUMN raw_path TEXT",
               "tried": "ALTER TABLE urls ADD COLUMN tried TEXT NOT NULL DEFAULT ''",
               "title": "ALTER TABLE urls ADD COLUMN title TEXT"}
-ACCOUNT_COLUMNS = ("api_low", "old_below", "old_above")  # added to twitter_accounts with GetXAPI
+ACCOUNT_COLUMNS = ("api_low", "old_below", "old_above", "old_found")  # added to twitter_accounts with GetXAPI and since
 
 FRONT_MATTER_KEYS = ("id", "url", "final_url", "source", "title", "author", "date", "site", "model", "folder", "fetched_at", "raw")
 FOLDERS_KEY = "bookmark_folders"  # after those: the one value that's a list, of the bookmark folders the document's links are in
@@ -286,9 +287,11 @@ class Store:
         for column, ddl in MIGRATIONS.items():
             if column not in columns:
                 self.db.execute(ddl)
-        if ACCOUNT_COLUMNS[0] not in {row[1] for row in self.db.execute("PRAGMA table_info(twitter_accounts)")}:
-            for column in ACCOUNT_COLUMNS:
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(twitter_accounts)")}
+        for column in ACCOUNT_COLUMNS:
+            if column not in columns:
                 self.db.execute(f"ALTER TABLE twitter_accounts ADD COLUMN {column} INTEGER")
+        if ACCOUNT_COLUMNS[0] not in columns:
             # twitterapi.io, which has shut down, went all the way back, so the walks it finished still count; its cursors don't
             self.db.execute("UPDATE twitter_accounts SET api_cursor = NULL, api_top = NULL")
         missing = self.db.execute("SELECT url FROM urls WHERE dedup_key IS NULL").fetchall()

@@ -666,6 +666,8 @@ X's search leaves out retweets older than a week or so. Retweets older than the 
 
 Every account's timeline is read before any account's older tweets are searched for. If GetXAPI's search isn't answering, the older tweets wait for the next run.
 
+A search that finds nothing older counts as the end of an account only if it still finds the last tweet it gave. If it doesn't, the account is left for the next run, which goes on from the same place. The log says how far back X's search has tweets of each account.
+
 Each run takes only what's new. GetXAPI's timeline is read down to the newest tweet of the last finished run, which costs $0.001 per account when nothing is new, and Scry is asked only for tweets that aren't saved yet. How far each account has got is kept in the manifest, so a run that was stopped carries on without paying for the same pages again. Accounts that were saved to the end with twitterapi.io count as finished, so only their newer tweets are read. These documents have `source: tweet:scry` or `tweet:getxapi`, and older ones can have `tweet:twitterapi`.
 
 ## AI chats

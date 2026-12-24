@@ -94,6 +94,7 @@ class Getxapi:
         self.others: dict[str, dict] = {}  # tweets that only a lookup finds
         self.fails: dict[tuple, tuple[int, int]] = {}  # what is asked: (HTTP status, how many more times it fails)
         self.empty: list[str] = []  # searches that find nothing the next time they're made, whatever there is
+        self.search_works = True  # if not, no search finds anything
         self.silent: set[str] = set()  # ids a lookup leaves out without saying it can't return them
         self.asked: list[tuple] = []
 
@@ -130,6 +131,8 @@ class Getxapi:
         q = request.query["q"]
         if failed := self._failed("search", q):
             return failed
+        if not self.search_works or q == accounts.SEARCH_CHECK:
+            return web.json_response({"query": q, "tweets": [api_tweet(99, "NASA")] if self.search_works else []})
         m = re.fullmatch(r"from:(\w+) max_id:(\d+)(?: since_id:(\d+))?", q)
         found = sorted((t for t in self.timelines.get(m.group(1).lower(), ())
                         if int(m.group(3) or 0) < int(t["id"]) <= int(m.group(2)) and not t["retweeted_tweet"]), key=lambda t: -int(t["id"]))
@@ -181,7 +184,7 @@ def test_getxapi_takes_the_timeline_then_everything_older_and_later_only_what_is
     run(store, ["Ada"], api, monkeypatch)
     assert api.asked == [("timeline", "ada", ""), ("timeline", "ada", "10010"), ("search", "from:Ada max_id:10009"),
                          ("search", "from:Ada max_id:10005"), ("search", "from:Ada max_id:10002"),  # each from below the one before
-                         ("search", "from:Ada max_id:10000"), ("search", "from:Ada max_id:10000")]  # and nothing is believed twice
+                         ("search", "from:Ada max_id:10000"), ("search", "from:Ada max_id:10002")]  # the end: it still finds 10001
     assert saved(store) == set(range(10001, 10013))
     meta, body = doc(store, 10008)
     assert meta["source"] == "tweet:getxapi" and body.endswith("RT @bob: cut sh…\n\nRetweeted @bob:\n\n> all of what bob said, 1 < 2 && so on")
@@ -218,7 +221,7 @@ def test_every_account_gets_its_newest_tweets_before_any_gets_its_oldest(store: 
     run(store, ["ada", "bob"], api, monkeypatch)
     assert [a for a in api.asked if "ada" in a[1]] == [
         ("timeline", "ada", ""), ("timeline", "ada", "10011"),
-        ("search", "from:ada max_id:10003"), ("search", "from:ada max_id:10000"), ("search", "from:ada max_id:10000")]
+        ("search", "from:ada max_id:10003"), ("search", "from:ada max_id:10000"), ("search", "from:ada max_id:10002")]
     assert saved(store) == {*range(10001, 10014), 20001} and state(store, "ada")["checked_at"] and state(store, "bob")["checked_at"]
 
 
@@ -268,9 +271,46 @@ def test_a_timeline_that_ends_by_repeating_its_last_page_is_finished(store: Stor
 
 def test_a_search_that_finds_nothing_is_made_again_before_that_is_believed(store: Store, monkeypatch):
     api = Getxapi({"ada": tweets_of("ada", 10010, 10001)}, shown=3)
-    api.empty = ["from:ada max_id:10007"]
+    api.empty = ["from:ada max_id:10010", "from:ada max_id:10004"]
     run(store, ["ada"], api, monkeypatch)
-    assert saved(store) == set(range(10001, 10011))
+    assert saved(store) == set(range(10001, 10011)) and not api.empty
+
+
+def test_a_search_that_loses_the_tweet_it_gave_last_is_not_the_end(store: Store, monkeypatch, caplog):
+    api = Getxapi({"ada": tweets_of("ada", 10010, 10001), "bob": tweets_of("bob", 20005, 20001)}, shown=3)
+    api.empty = ["from:ada max_id:10004", "from:ada max_id:10006"]  # the second asks for 10005 too, which it has given
+    with caplog.at_level(logging.INFO):
+        run(store, ["ada", "bob"], api, monkeypatch)
+    assert saved(store) == {*range(10005, 10011), *range(20001, 20006)}  # and the others go on
+    assert state(store, "ada")["old_below"] == 10004 and not state(store, "ada")["checked_at"]
+    assert "there may be older ones" in caplog.text and "1 account left for the next run" in caplog.text
+    run(store, ["ada"], api, monkeypatch)
+    assert saved(store) == {*range(10001, 10011), *range(20001, 20006)} and state(store, "ada")["checked_at"]
+
+
+def test_a_tweet_deleted_since_the_search_gave_it_does_not_keep_an_account_unfinished(store: Store, monkeypatch):
+    api = Getxapi({"ada": tweets_of("ada", 10008, 10001)}, shown=3)
+    run(store, ["ada"], api, monkeypatch, api_dollars=PAGE + 2 * SEARCH)
+    assert state(store, "ada")["old_below"] == 10002
+    del api.timelines["ada"][-4:]  # 10003, the last it gave, and everything near it
+    run(store, ["ada"], api, monkeypatch)
+    assert not state(store, "ada")["checked_at"]
+    run(store, ["ada"], api, monkeypatch)
+    assert state(store, "ada")["checked_at"] and state(store, "ada")["old_below"] is None
+
+
+def test_an_account_the_search_has_nothing_of_is_finished_only_while_the_search_works(store: Store, monkeypatch, caplog):
+    only_retweets = [{**t, "retweeted_tweet": api_tweet(777, "cy", "what cy said")} for t in tweets_of("ada", 10003, 10001)]
+    api = Getxapi({"ada": only_retweets, "bob": tweets_of("bob", 20005, 20001)}, shown=3)
+    api.search_works = False
+    with caplog.at_level(logging.WARNING):
+        run(store, ["ada", "bob"], api, monkeypatch)
+    assert [a[1] for a in api.asked if a[0] == "search"] == ["from:ada max_id:10003"] * 2 + [accounts.SEARCH_CHECK]  # and no more for bob
+    assert "2 accounts left for the next run" in caplog.text and not state(store, "ada")["checked_at"]
+    api.search_works = True
+    run(store, ["ada", "bob"], api, monkeypatch)
+    assert saved(store) == {*range(10001, 10004), *range(20001, 20006)}
+    assert state(store, "ada")["checked_at"] and state(store, "bob")["checked_at"]
 
 
 def test_a_search_that_is_down_costs_one_try_and_leaves_the_older_tweets_for_later(store: Store, monkeypatch, caplog):
@@ -315,10 +355,22 @@ def test_a_walk_twitterapi_io_finished_still_counts_and_its_cursors_do_not(tmp_p
     for cursor in (None, "DAAC"):  # the second time, the cursor is GetXAPI's own and stays
         s = Store(tmp_path / "data")
         assert state(s, "ada") == {"checked_at": "2026-12-01", "api_newest": 10005, "api_cursor": cursor, "api_top": None, "api_low": None,
-                                   "old_below": None, "old_above": None, "scry_after": 10004, "scry_count": 4}
+                                   "old_below": None, "old_above": None, "old_found": None, "scry_after": 10004, "scry_count": 4}
         accounts._remember(s, "ada", api_cursor="DAAC")
         s.commit()
         s.close()
+
+
+def test_a_manifest_from_before_old_found_gets_it_and_keeps_its_place(tmp_path: Path):
+    Store(tmp_path / "data").close()
+    db = sqlite3.connect(tmp_path / "data" / "manifest.sqlite")
+    db.executescript("ALTER TABLE twitter_accounts DROP COLUMN old_found;"
+                     "INSERT INTO twitter_accounts (handle, api_newest, api_cursor, api_top, old_below) VALUES ('ada', 9, 'DAAC', 8, 7);")
+    db.close()
+    s = Store(tmp_path / "data")
+    now = state(s, "ada")
+    assert (now["api_cursor"], now["api_top"], now["old_below"], now["old_found"]) == ("DAAC", 8, 7, None)
+    s.close()
 
 
 # -- Scry, stood in for by its own queries ---------------------------------------------------------

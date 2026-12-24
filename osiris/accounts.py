@@ -14,9 +14,10 @@ takes what is new since the run before, from whichever of these is turned on:
    --getxapi-max-dollars. The next run carries on from there.
 
 The search goes by tweet id (max_id), not by cursor: GetXAPI warns that X's own cursors repeat
-themselves or stop early some ten pages into a search. X's search leaves out retweets older than a
-week or so. Scry has those, often with the original cut short, so with both on they're looked up
-whole on GetXAPI by their ids.
+themselves or stop early some ten pages into a search. A search that finds nothing has reached the
+account's first tweet only if it still finds the last tweet it gave. If it doesn't, the next run
+goes on from there. X's search leaves out retweets older than a week or so. Scry has those, often
+with the original cut short, so with both on they're looked up whole on GetXAPI by their ids.
 
 With Scry alone, what it holds of an account is whatever it happened to see, so it's also asked to
 collect the account: it then walks back through the account's latest 3,200 or so tweets in its own
@@ -30,7 +31,7 @@ import asyncio
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -48,12 +49,14 @@ LIST_MAX_BYTES = 1 << 20  # a longer file isn't a list of usernames
 LINE = re.compile(r"(?:(?:https?://)?(?:www\.|mobile\.)?(?:x|twitter)\.com/)?@?([A-Za-z0-9_]{1,15})/?(?:\?\S*)?", re.I)
 NOT_ACCOUNTS = {"home", "i", "search", "explore", "settings", "notifications", "messages", "compose", "intent",
                 "share", "hashtag", "login", "signup"}  # x.com's own pages
-STATE = ("checked_at", "api_newest", "api_cursor", "api_top", "api_low", "old_below", "old_above", "scry_after", "scry_count")
+STATE = ("checked_at", "api_newest", "api_cursor", "api_top", "api_low", "old_below", "old_above", "old_found",
+         "scry_after", "scry_count")
 API_DOLLARS = 5.0
 TIMELINE = "/twitter/user/tweets_and_replies"
 TIMELINE_NANODOLLARS = 1_000_000  # GetXAPI: $0.001 a page of up to 20 tweets, whatever is on it
 SEARCH = "/twitter/tweet/advanced_search_v2"  # not advanced_search, which turned away 95% of requests in December 2026
 SEARCH_NANODOLLARS = 1_500_000  # $0.0015 a page of up to 20
+SEARCH_CHECK = "from:NASA"  # a search that always has tweets to find, unless searching itself isn't working
 CUT = re.compile(r"…(\s*https://t\.co/\w+)?\s*$")  # how a text that Scry has only the beginning of ends
 PROGRESS_EVERY = 30.0  # seconds between lines saying how far a long walk has got
 SCRY_HANDLES = 200  # usernames looked up at once
@@ -197,6 +200,12 @@ def _day(tweet: dict) -> str:
         return str(tweet.get("createdAt") or "an unknown date")
 
 
+def _day_of_id(tweet_id: int) -> str:
+    """The day a tweet was posted, which its id holds since November 2010."""
+    day = datetime.fromtimestamp(((tweet_id >> 22) + 1288834974657) / 1000, timezone.utc).strftime("%Y-%m-%d")
+    return "November 2010" if day <= "2010-11-04" else day
+
+
 async def _timeline(walk: Walk) -> bool:
     """Save what's new on the account's timeline. False if it had to stop before the end."""
     resumed = bool(_state(walk.store, walk.handle)["api_cursor"])
@@ -238,34 +247,58 @@ async def _down_the_timeline(walk: Walk) -> bool:
             return True
         if not fresh or not data.get("has_more") or not cursor or cursor in cursors:  # as far as X shows it
             above = min(newest, state["old_above"] or 0) if state["old_below"] else newest  # with what an earlier walk left
-            walk.keep(tweets, **finished, old_below=low, old_above=above)
+            walk.keep(tweets, **finished, old_below=low, old_above=above, old_found=None)
             return True
         cursors.add(cursor)
         walk.keep(tweets, api_cursor=cursor, api_top=top, api_low=low)
     return False
 
 
+class SearchDown(ValueError):
+    """The search finds nothing at all, for any account."""
+
+
+async def _search(walk: Walk, below: int, above: int) -> list[dict]:
+    """The account's newest tweets from id `below` down, but none as old as `above`."""
+    tweets, _ = await walk.page(SEARCH, {"q": f"from:{walk.handle} max_id:{below}" + (f" since_id:{above}" if above else ""),
+                                         "product": "Latest"}, SEARCH_NANODOLLARS)
+    asked_for = [t for t in tweets if int(t["id"]) <= below]
+    if tweets and not asked_for:
+        raise ValueError("GetXAPI's search sent other tweets than it was asked for")
+    return asked_for
+
+
+async def _search_works(walk: Walk) -> bool:
+    data = await walk.api.get(SEARCH, {"q": SEARCH_CHECK, "product": "Latest"})
+    walk.budget.charge(SEARCH_NANODOLLARS)
+    return bool(getx_tweets(data.get("tweets")))
+
+
 async def _older(walk: Walk) -> bool:
     """Search for the account's tweets that its timeline didn't reach, newest first, each page asked for
     by the oldest id of the one before. False if it had to stop before the end."""
     state = _state(walk.store, walk.handle)
-    below, above = state["old_below"] or 0, state["old_above"] or 0
-    empty = False
+    below, above, found = state["old_below"] or 0, state["old_above"] or 0, state["old_found"]
     while below > above:
         if walk.out_of_money():
             return False
-        tweets, _ = await walk.page(SEARCH, {"q": f"from:{walk.handle} max_id:{below}" + (f" since_id:{above}" if above else ""),
-                                             "product": "Latest"}, SEARCH_NANODOLLARS)
+        tweets = await _search(walk, below, above)
+        if not tweets:  # the end, or a search that isn't working: ask again, along with the tweet it gave last
+            tweets = await _search(walk, below + 2 if found else below, above)  # that one is at below + 1
+            if not tweets:
+                if not await _search_works(walk):
+                    raise SearchDown("its search finds nothing at the moment, whatever it's asked for")
+                if found:  # that tweet may have been deleted, so the next run believes the same answer
+                    walk.keep([], old_found=None)
+                    raise ValueError("its search found no more tweets, nor the last one it gave, so there may be older ones")
         ids = [i for t in tweets if (i := int(t["id"])) <= below]
-        if tweets and not ids:
-            raise ValueError("GetXAPI's search sent other tweets than it was asked for")
-        if not ids and empty:
+        if not ids:
             break
-        empty = not ids  # nothing found is only believed the second time: the end can't be told from a search that failed
-        if ids:
-            below = min(ids) - 1
-            walk.keep(tweets, old_below=below)
-    walk.keep([], old_below=None, old_above=None)
+        below, found = min(ids) - 1, 1
+        walk.keep(tweets, old_below=below, old_found=found)
+    if not above:  # otherwise it got to where an earlier walk began
+        log.info("twitter: @%s: X's search has nothing of this account from before %s", walk.handle, _day_of_id(below + 1))
+    walk.keep([], old_below=None, old_above=None, old_found=None)
     return True
 
 
@@ -413,7 +446,7 @@ async def run_accounts(store: Store, handles: list[str], scry: ScryTweets | None
             if status in (403, 404, 410):  # no such account, or a protected or suspended one
                 log.warning("twitter: @%s: GetXAPI says: %s", walk.handle, getattr(e, "message", e))
                 return True
-            down = isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError)) or status == 429 or (status or 0) >= 500
+            down = isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError, SearchDown)) or status == 429 or (status or 0) >= 500
             if not api.refused:
                 log.error("twitter: @%s: GetXAPI failed, so the next run tries again: %s", walk.handle, e)
             return False
@@ -461,7 +494,7 @@ async def run_accounts(store: Store, handles: list[str], scry: ScryTweets | None
                 unfinished += len(left) - n
                 break
             found = await ask(_older, walk)
-            log.info("twitter: @%s: %s, older ones included", walk.handle, walk)
+            log.info("twitter: @%s: %s%s", walk.handle, walk, ", older ones included" if found else "")
             if found and done:
                 _remember(store, walk.handle, checked_at=now_iso())
             unfinished += not (found and done)
