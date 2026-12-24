@@ -171,7 +171,13 @@ def main():
         elif name == LINK_LIST:
             urls = extract_text(path)
         else:
-            urls = extract_session_buddy(path, parts)
+            try:
+                urls = extract_session_buddy(path, parts)
+            except ValueError as e:  # cut short, say: the other files are still read, and this one again next time
+                print(f"{name}: left out, because it isn't valid JSON ({e})", file=sys.stderr)
+                if args.manifest:
+                    read.pop()
+                continue
         filtered = added = 0
         for u in urls:
             if u not in keys:

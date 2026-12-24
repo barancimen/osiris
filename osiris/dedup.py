@@ -38,11 +38,14 @@ def unwrap(u):
 
 def keep(u):
     """Web pages and local files, no Google (except Scholar)/Gmail, no local servers."""
+    try:
+        host = bare_host(u)
+    except ValueError:
+        return False  # not an address, such as http://[example/page
     if FILE_URL.match(u):
         return True
     if not re.match(r'^https?://', u, re.I):
         return False  # chrome://, chrome-extension://, blob:, javascript:, data:, about:, ...
-    host = bare_host(u)
     if host.startswith('scholar.google.'):
         return True  # the one Google service worth keeping
     if not host or LOCAL_HOST.match(host) or GOOGLE_HOST.search(host) or host.endswith('gmail.com'):

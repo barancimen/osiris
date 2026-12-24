@@ -30,6 +30,20 @@ def test_repeats_are_dropped_keeping_the_first_spelling_in_order(tmp_path: Path,
     assert "session-buddy-2.json: 4 total, 1 filtered, 1 new, running unique 3" in report
 
 
+def test_a_malformed_address_or_a_damaged_file_does_not_stop_the_rest(tmp_path: Path, monkeypatch, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    backup(folder, "session-buddy-1.json", ["https://a.example/", "http://[broken/x", "file://[broken/y"])
+    (folder / "session-buddy-2.json").write_text('{"collections": [{"folders": [{"li')
+    (folder / "more.txt").write_text("http://[broken/x\nhttps://b.example/\n")
+    hashes = tmp_path / "hashes"
+    more = ("--manifest", str(tmp_path / "none.sqlite"), "--hashes-out", str(hashes))
+    assert collect(tmp_path, monkeypatch, *more) == ["https://a.example/", "https://b.example/"]
+    report = capsys.readouterr().err
+    assert "session-buddy-1.json: 3 total, 2 filtered" in report and "session-buddy-2.json: left out" in report
+    assert [line.split("\t")[1] for line in hashes.read_text().splitlines()] == ["session-buddy-1.json", "more.txt"]  # so it's read again
+
+
 SAVED, SEEN = ["https://saved.example/a", "https://saved.example/b"], ["https://seen.example/c", "https://saved.example/a"]
 
 
