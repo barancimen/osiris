@@ -118,6 +118,9 @@ td.zero { color: var(--line-strong); }
 #detail { height: 340px; }
 #detail-box { margin-top: 6px; padding-top: 0; border-top: 0; }
 #detail-box summary { font-size: 11px; font-weight: 400; color: var(--muted); }
+.log-head { display: flex; gap: 8px; align-items: flex-end; margin-bottom: 4px; }
+.log-head .hint { flex: 1; }
+.btn.small { font-size: 12px; padding: 0 8px; flex: none; }
 .detail-bar { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
 .detail-bar input { flex: 1; min-width: 0; font-size: 12px; }
 #detail .debug { color: var(--muted); }
@@ -283,6 +286,11 @@ async function api(path, body, signal) {
   if (!res.ok) { const text = await res.text(); throw new Error(text || res.statusText); }
   return res.json();
 }
+async function copyLines(lines) {
+  if (!lines.length) { toast("There are no lines to copy."); return; }
+  await navigator.clipboard.writeText(lines.join("\n") + "\n");
+  toast(lines.length === 1 ? "Copied 1 line" : `Copied ${fmt(lines.length)} lines`);
+}
 // a request cancelled because a newer one replaced it isn't an error
 const guarded = fn => async (...args) => { try { return await fn(...args); } catch (e) { if (e.name !== "AbortError") toast(e.message); } };
 
@@ -356,6 +364,8 @@ const HELP = {
   scry_arxiv: "For papers with only their summary so far, take the full text from Scry if it has it, and don't ask arXiv for those. Far faster, but Scry's copy drops formulas and is about a quarter shorter. Your paper IDs are sent to Scry. Papers Scry doesn't have still come from arXiv.",
   scry_arxiv_dollars: "Scry charges for the data it sends beyond a free allowance. Once a run has spent this much on papers, the rest wait for the next run.",
   log_font_px: "How big the text in the log is.",
+  "log-copy": "Copy the whole log to the clipboard, from the start of the job, including lines from before you opened this page.",
+  "detail-copy": "Copy the detailed log to the clipboard, up to its last 20,000 lines. If you've typed something in the box, only the lines containing it are copied. The whole detailed log of each job is in the logs folder of the archive.",
   "detail-log": "Everything osiris does, as it happens: every web request with its answer, size and time, every Scry query, every document saved or failed and why, each fallback tried on a link, retries and waits, sites skipped, full error tracebacks, and what you do on this page, with the lines of the log above among them. Only fetched while it's open. Each job's detailed log is also saved in the logs folder of the output folder, which keeps the 20 newest.",
   "llm-summary": "DeepSeek's deepseek-flash reads detailed counts of what's waiting, failed, thin and skipped, your settings and the end of this log, and writes a short summary of the main issues and what to do about them here. It works before, during or after a run, and the × next to it cancels a summary you're waiting for. DeepSeek gets the counts, sites, reasons and some example links, but no document's text. It takes about a minute, costs 1 or 2 cents, and needs DEEPSEEK_API_KEY in .env.",
   refetch_arxiv_pdfs: "For papers whose full text came from a PDF, look at arXiv's web version again. It's cleaner, so it replaces the PDF text unless it's less than half as long. Each paper is only looked at again until its web version has really been read, so it's safe to leave on.",
@@ -581,7 +591,9 @@ function renderArchive() {
           }}), "px"),
       ),
       h("div", {id: "run-progress", hidden: true}, h("div", {class: "bar"}, h("i", {id: "run-bar"})), h("p", {class: "progress-text", id: "run-text"})),
-      h("p", {class: "hint", id: "start-hint", style: "margin-bottom:6px"}, "Already archived URLs and files are skipped, so it's safe to start again at any time."),
+      h("div", {class: "log-head"},
+        h("p", {class: "hint"}, "Already archived URLs and files are skipped, so it's safe to start again at any time."),
+        h("button", {class: "btn small", id: "log-copy", title: help("log-copy"), onclick: guarded(async () => copyLines((await api("/api/log")).lines))}, "Copy log")),
       h("div", {id: "log", tabindex: 0, "aria-label": "Job output", style: `font-size:${config.options.log_font_px}px`}),
       h("div", {class: "log-foot"}, h("button", {class: "btn link", id: "llm-summary", title: help("llm-summary"),
         onclick: guarded(() => api("/api/llm-summary", {}).then(tick))}, "LLM summary of current status and issues"),
@@ -923,8 +935,13 @@ const Detail = {
       h("div", {class: "detail-bar"},
         h("input", {type: "search", placeholder: "Show only lines containing…", "aria-label": "Show only lines containing", oninput: e => {
           clearTimeout(this.timer);
-          this.timer = setTimeout(() => { this.filter = e.target.value.trim().toLowerCase(); this.render(); }, 200);
-        }})),
+          this.timer = setTimeout(() => {
+            this.filter = e.target.value.trim().toLowerCase();
+            $("#detail-copy").textContent = this.filter ? "Copy these lines" : "Copy detailed log";
+            this.render();
+          }, 200);
+        }}),
+        h("button", {class: "btn small", id: "detail-copy", title: help("detail-copy"), onclick: guarded(() => copyLines(this.lines.filter(line => this.shows(line))))}, "Copy detailed log")),
       h("div", {id: "detail", tabindex: 0, "aria-label": "Detailed log", style: `font-size:${config.options.log_font_px}px`}));
   },
   query() { return $("#detail-box")?.open ? `&detail=${Math.max(this.seen, 0)}` : ""; },

@@ -62,6 +62,8 @@ HOSTNAME = re.compile(r"^[a-z0-9.-]+$")
 HOST_PATTERN = re.compile(r"[a-z0-9.*?-]+")
 ADDRESS_EVERY = 20  # log lines in the terminal between reminders of the page's address
 STAMPED = re.compile(r"\d\d:\d\d:\d\d ")  # how `osiris` log lines start, so the page doesn't add a second time
+LOG_LINES = 100_000  # lines of a job's log the page server keeps, days of a run, for Copy log
+PAGE_LINES = 3000  # the newest of them, which are all a page that opens or reloads is sent
 DETAIL_LINES = 20_000  # lines of the detailed log the page server keeps
 DETAIL_FILES = 20  # jobs' detailed logs kept in <out>/logs
 LOGS_DIR = "logs"
@@ -100,7 +102,7 @@ class Job:
         self.task: asyncio.Task | None = None
         self.proc: asyncio.subprocess.Process | None = None
         self.name = self.step = ""
-        self.lines: deque[str] = deque(maxlen=3000)
+        self.lines: deque[str] = deque(maxlen=LOG_LINES)
         self.count = 0  # lines ever written, so the page only asks for what's new
         # the detailed log: every line above and the detailed ones, kept across jobs, and each job's in a file
         self.detail: deque[str] = deque(maxlen=DETAIL_LINES)
@@ -657,7 +659,7 @@ async def state(request: web.Request) -> web.Response:
     app = request.app
     out, job, failures = app["out"], app["job"], app["failures"]
     since = int(request.query.get("since", 0))
-    new = max(job.count - since, 0)
+    new = min(max(job.count - since, 0), PAGE_LINES)
     lines = list(job.lines)[-new:] if new else []
     db = review.connect(out)
     try:
@@ -678,6 +680,11 @@ async def state(request: web.Request) -> web.Response:
         "llm_busy": _llm_busy(app),
         "out": str(out),
     })
+
+
+async def whole_log(request: web.Request) -> web.Response:
+    """The job's log from its start, for Copy log: a page has only the lines since shortly before it was opened."""
+    return web.json_response({"lines": list(request.app["job"].lines)})
 
 
 def _keys() -> dict[str, bool]:
@@ -1845,6 +1852,7 @@ def make_app(out: str | os.PathLike, search_index: bool = False) -> web.Applicat
     app.add_routes([
         web.get("/", index),
         web.get("/api/state", state),
+        web.get("/api/log", whole_log),
         web.get("/api/config", get_config),
         web.post("/api/config", set_config),
         web.get("/api/browse", browse),
