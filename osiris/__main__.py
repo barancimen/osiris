@@ -600,6 +600,7 @@ def cmd_search(args: argparse.Namespace) -> None:
     from . import search
 
     refresh_search_index(args.out)
+    review.connect(args.out).close()  # creates it if there has been no garbage check: the search reads the scores too
     found = search.search(args.out, " ".join(args.query), lane=args.lane or "", limit=args.limit)
     for item in found["items"]:
         text = "".join(piece for piece, _ in item.pop("snippet") or ())
