@@ -666,6 +666,8 @@ Where the tweets come from depends on what's turned on.
 
 X's search leaves out retweets older than a week or so. Retweets older than the timeline goes back are therefore only saved if Scry has them.
 
+GetXAPI lets a free account ask once every 2 seconds and has no such limit for a paid one. osiris sends requests without a pause until GetXAPI refuses one and names a limit, sends that one again, and keeps to the limit for the rest of the run. A refused request isn't billed. With paid credits nothing is refused, so nothing slows down, and there's no setting to change.
+
 Every account's timeline is read before any account's older tweets are searched for. If GetXAPI's search isn't answering, the older tweets wait for the next run.
 
 A search that finds nothing older counts as the end of an account only if it still finds the last tweet it gave. If it doesn't, the account is left for the next run, which goes on from the same place. The log says how far back X's search has tweets of each account.

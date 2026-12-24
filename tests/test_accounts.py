@@ -6,6 +6,7 @@ import logging
 import re
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -97,8 +98,11 @@ class Getxapi:
         self.search_works = True  # if not, no search finds anything
         self.silent: set[str] = set()  # ids a lookup leaves out without saying it can't return them
         self.asked: list[tuple] = []
+        self.limit = lambda: None  # what a request is refused with, if it comes too soon
 
     def _failed(self, *asked) -> web.Response | None:
+        if too_soon := self.limit():
+            return web.json_response({"error": too_soon}, status=429)
         self.asked.append(asked)
         for what in (asked, asked[:1]):
             status, times = self.fails.get(what, (0, 0))
@@ -612,6 +616,55 @@ def test_getxapi_is_asked_a_hundred_at_a_time_for_what_scry_lacks(store: Store, 
     assert status.pop("10251") == status.pop(str(2**63)) == "failed:not_found"
     assert status.pop("10249") == "pending:" and set(status.values()) == {"ok:"}  # not answered for, so not taken for deleted
     assert "1 tweets wait" in caplog.text
+
+
+class Clock:
+    """Time that only passes when osiris waits, and a second for each request."""
+
+    def __init__(self, monkeypatch):
+        self.now, self.waits = 1000.0, []
+        monkeypatch.setattr(twitter, "time", SimpleNamespace(monotonic=lambda: self.now))
+        monkeypatch.setattr(twitter, "asyncio", SimpleNamespace(sleep=self.sleep, TimeoutError=asyncio.TimeoutError))
+
+    async def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+FREE = "Rate limit exceeded — free accounts are limited to 1 request every 2 seconds. Add credits to raise this limit."
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_requests_are_spaced_only_once_getxapi_names_a_limit(store: Store, monkeypatch, caplog, paid):
+    clock, taken, refused = Clock(monkeypatch), [], []
+    api = Getxapi({"ada": tweets_of("ada", 10600, 10001)})
+
+    def limit() -> str | None:
+        came, clock.now = clock.now, clock.now + 1
+        if not paid and taken and came - taken[-1] < 2:
+            refused.append(came)
+            return FREE
+        taken.append(came)
+
+    api.limit = limit
+    store.add([route(f"https://x.com/ada/status/{tid}") for tid in range(10001, 10601)])
+    with caplog.at_level(logging.INFO):
+        run(store, [], api, monkeypatch)
+    assert saved(store) == set(range(10001, 10601)) and len(api.asked) == 6
+    if paid:
+        assert not clock.waits and "limits how often" not in caplog.text
+    else:
+        assert len(refused) == 1 and caplog.text.count(FREE) == 1  # the one that says what the limit is
+        assert max(b - a for a, b in zip(taken[1:], taken[2:])) < 2.5  # and no slower than it has to be
+
+
+def test_a_busy_moment_at_getxapi_does_not_slow_the_rest_of_the_run(store: Store, monkeypatch):
+    clock, api = Clock(monkeypatch), Getxapi({"ada": tweets_of("ada", 10300, 10001)})
+    busy = ["Please try again shortly."]
+    api.limit = lambda: busy.pop() if busy and api.asked else None
+    store.add([route(f"https://x.com/ada/status/{tid}") for tid in range(10001, 10301)])
+    run(store, [], api, monkeypatch)
+    assert len(saved(store)) == 300 and len(clock.waits) == 1  # before asking for that one again
 
 
 # -- the page --------------------------------------------------------------------------------------

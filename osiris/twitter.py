@@ -17,6 +17,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import time
 from collections.abc import Iterable
 
 import aiohttp
@@ -34,6 +36,10 @@ BATCH = 100  # the most it takes at once; more returns HTTP 400
 MAX_RETRIES = 5
 RETRY_BACKOFF = 2.0
 MAX_WAIT = 60.0  # seconds: the longest wait it can ask for before a retry
+# How it words an account's own limit, which free accounts have ("limited to 1 request every 2 seconds").
+# Its other 429s, such as "Please try again shortly", are about the moment and set no pace.
+RATE_LIMIT = re.compile(r"(\d+) requests? (?:every|per) (?:(\d+(?:\.\d+)?) )?(second|minute)", re.I)
+RATE_MARGIN = 0.25  # seconds added to that pace, as requests don't all take equally long to get there
 KEY_ENV = "GETXAPI_KEY"
 SLICE = 2000  # waiting tweets looked up and saved at a time, so a stopped run keeps what it has
 SCRY_DOLLARS = 1.0
@@ -65,18 +71,40 @@ class GetxError(Exception):
 
 class GetxApi:
     """GetXAPI, asked one thing at a time. Once it refuses the key or has no credit left, `refused` is
-    set and nothing more should be asked of it in this run."""
+    set and nothing more should be asked of it in this run. Requests follow each other without a pause
+    until it names a limit on the account, and are then spaced to fit it for the rest of the run, so a
+    paid account, which has none, is never slowed down."""
 
     def __init__(self, session: aiohttp.ClientSession, key: str):
         self.session = session
         self.headers = {"Authorization": f"Bearer {key}"}
         self.refused = False
+        self.gap = 0.0  # seconds from one request to the next
+        self.next_at = 0.0  # when the next one may go, on the monotonic clock
+
+    async def _turn(self) -> None:
+        """Wait until the account's limit allows another request."""
+        if (wait := self.next_at - time.monotonic()) > 0:
+            await asyncio.sleep(wait)
+        self.next_at = time.monotonic() + self.gap
+
+    def _keep_to_limit(self, message: str) -> bool:
+        """Space requests as the limit this 429 names asks, or further apart if they already were. True if
+        it's the first in the run to name one."""
+        if not (m := RATE_LIMIT.search(message)):
+            return False
+        first = not self.gap
+        seconds = float(m.group(2) or 1) * (60 if m.group(3).lower() == "minute" else 1) / max(int(m.group(1)), 1)
+        self.gap = min(max(seconds + RATE_MARGIN, self.gap * 1.5), MAX_WAIT)
+        return first
 
     async def get(self, path: str, params: dict) -> dict:
         """One answer, asked for again after a 429, a 5xx or a network error, none of which are billed."""
         last_exc: Exception | None = None
         for attempt in range(1, MAX_RETRIES + 1):
             delay = RETRY_BACKOFF**attempt
+            explained = False
+            await self._turn()
             try:
                 async with self.session.get(f"{BASE_URL}{path}", params=params, headers=self.headers,
                                             timeout=aiohttp.ClientTimeout(total=60)) as resp:
@@ -100,11 +128,18 @@ class GetxApi:
                     asked_for = str(data.get("retry_after") or resp.headers.get("Retry-After") or "")
                     if asked_for.isdigit():
                         delay = max(delay, min(int(asked_for), MAX_WAIT))
+                    if resp.status == 429:
+                        explained = self._keep_to_limit(e.message)
+                        delay = max(delay, self.gap)
+                        if explained:
+                            log.info("twitter: GetXAPI limits how often this account can ask, so requests are now %.1f seconds"
+                                     " apart until the run ends. The one it refused is sent again (%s)", self.gap, e)
             except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
                 last_exc = e
             if attempt < MAX_RETRIES:
-                log.log(logging.WARNING if attempt > 1 else logging.INFO, "twitter: GetXAPI: retry %d/%d in %.0fs: %s",
-                        attempt, MAX_RETRIES, delay, last_exc or "no answer")
+                if not explained:
+                    log.log(logging.WARNING if attempt > 1 else logging.INFO, "twitter: GetXAPI: retry %d/%d in %.0fs: %s",
+                            attempt, MAX_RETRIES, delay, last_exc or "no answer")
                 await asyncio.sleep(delay)
         raise last_exc  # type: ignore[misc]
 
