@@ -145,6 +145,8 @@ ACCOUNT_COLUMNS = ("api_low", "old_below", "old_above")  # added to twitter_acco
 FRONT_MATTER_KEYS = ("id", "url", "final_url", "source", "title", "author", "date", "site", "model", "folder", "fetched_at", "raw")
 FOLDERS_KEY = "bookmark_folders"  # after those: the one value that's a list, of the bookmark folders the document's links are in
 DONE = ("ok", "thin")
+SETTLED = "(status IN ('ok', 'thin') OR reason = 'deleted')"  # of a document that a new link to it mustn't have fetched again
+SHARED_STATE = ("lane", "status", "reason", "http_status", "final_url", "chars", "title", "tried")  # what such a link takes from it
 TMP_DIR = ".osiris-tmp"
 REFRESH = "refresh"  # in `tried`: this PDF is done in a refresh that hasn't finished
 REFRESH_FINISHED = "refresh finished"  # in the log, after which a lane's marks are cleared
@@ -298,13 +300,13 @@ class Store:
 
     def add(self, routes: Iterable[Route]) -> tuple[int, int]:
         """Queue routes whose dedup key isn't in the manifest yet. Returns (added, already known).
-        A link to a tweet already in the manifest, under another username, is recorded with that
-        tweet's state rather than queued, so it isn't fetched again. So is a link to a conversation
-        imported from a chat export."""
+        A link to a document already saved, or deleted on purpose, is recorded with that document's
+        state rather than queued: fetching it again could only lose what's there. So is a link to a
+        tweet in any state, under another username, or to a conversation imported from a chat export."""
         known = {key for (key,) in self.db.execute("SELECT dedup_key FROM urls")}
         shared = {row[0]: row[1:] for row in self.db.execute(
-            "SELECT doc_key, lane, status, reason, http_status, final_url, chars, title, tried FROM urls"
-            " WHERE doc_key LIKE 'tweet:%' OR doc_key LIKE 'chat:%' GROUP BY doc_key")}
+            f"SELECT doc_key, {', '.join(SHARED_STATE)} FROM urls WHERE doc_key != url"
+            f" AND ({SETTLED} OR doc_key LIKE 'tweet:%' OR doc_key LIKE 'chat:%') GROUP BY doc_key")}
         rows, aliases, seen = [], [], 0
         for r in routes:
             if r.dedup_key in known:
@@ -317,8 +319,8 @@ class Store:
             status = "skipped" if r.lane == "skip" else "pending"
             rows.append((r.url, r.lane, r.doc_key, r.doc_id, status, r.reason, now_iso(), r.dedup_key))
         self.db.executemany(
-            "INSERT OR IGNORE INTO urls (url, doc_key, doc_id, updated_at, dedup_key, lane, status, reason,"
-            " http_status, final_url, chars, title, tried) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT OR IGNORE INTO urls (url, doc_key, doc_id, updated_at, dedup_key, {', '.join(SHARED_STATE)})"
+            f" VALUES ({', '.join('?' * (5 + len(SHARED_STATE)))})",
             aliases,
         )
         before = self.db.total_changes
@@ -330,6 +332,34 @@ class Store:
         self.db.commit()
         added = self.db.total_changes - before
         return added, seen + len(aliases) + len(rows) - added  # INSERT OR IGNORE: same normalized URL, different key
+
+    def settle_shared(self) -> tuple[int, int]:
+        """Put right what earlier versions did when they fetched a document again for a new link to it.
+        A document marked failed whose text is still here counts as saved again, and a waiting link to
+        a document that's saved, or deleted on purpose, takes its state. Returns (documents, links)."""
+        from .extract import MIN_CHARS
+
+        restored = 0
+        # a failure leaves the length of what was saved before, so these had text once
+        for key, did in self.db.execute("SELECT doc_key, doc_id FROM urls WHERE status = 'failed' AND chars > 0"
+                                        " AND doc_id IS NOT NULL GROUP BY doc_key").fetchall():
+            if (doc := self.read_doc(did)) is None:
+                continue
+            ok = len(doc[1]) >= MIN_CHARS
+            self.db.execute("UPDATE urls SET status = ?, reason = ?, http_status = NULL, chars = ?, title = ? WHERE doc_key = ?",
+                            ("ok" if ok else "thin", None if ok else "short", len(doc[1]), str(doc[0].get("title") or ""), key))
+            restored += 1
+        waiting = self.db.execute("SELECT DISTINCT doc_key, doc_id FROM urls WHERE status = 'pending' AND doc_key IN"
+                                  f" (SELECT doc_key FROM urls WHERE {SETTLED})").fetchall()
+        links = 0
+        for key, did in waiting:
+            state = self.db.execute(f"SELECT {', '.join(SHARED_STATE)} FROM urls WHERE doc_key = ? AND {SETTLED} LIMIT 1", (key,)).fetchone()
+            links += self.db.execute(f"UPDATE urls SET {', '.join(f'{c} = ?' for c in SHARED_STATE)}"
+                                     " WHERE doc_key = ? AND status = 'pending'", (*state, key)).rowcount
+            if state[1] in DONE and (folders := self.bookmark_folders(key)):
+                self.write_folders_line(did, folders)
+        self.db.commit()
+        return restored, links
 
     def queue(self, routes: Iterable[Route]) -> None:
         """Queue routes the caller knows the manifest doesn't have, without reading it through to

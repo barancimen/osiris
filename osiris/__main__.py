@@ -263,6 +263,11 @@ def cmd_run(args: argparse.Namespace) -> None:
     rerouted = store.reroute(route)
     if rerouted:
         log.info("%d unfinished URLs re-routed by the current rules", rerouted)
+    restored, settled = store.settle_shared()
+    if restored:
+        log.info("%d saved documents that a later failed download had marked as failed count as saved again", restored)
+    if settled:
+        log.info("%d waiting links lead to documents that are already saved or deleted, so they aren't fetched", settled)
     if args.retry_failed or args.retry_host:
         log.info("re-queued %d failed URLs%s", store.requeue(lanes, hosts=args.retry_host),
                  f" on {', '.join(args.retry_host)}" if args.retry_host else "")

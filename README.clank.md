@@ -249,6 +249,8 @@ A run ends with the table of every lane's counts and then with what it added: ho
 
 `osiris run` only queues URLs whose dedup key isn't already in the manifest, so it's safe to repeat. The key comes from `osiris/dedup.py`, which `extract_urls.py` shares. It removes tracking parameters and treats `twitter.com` as `x.com`, `www.`, `m.` and `old.` hosts as the same site, and arXiv abs, pdf and html links as one paper.
 
+Some links lead to a document that others share, such as two issues in one GitHub repo or two comments in one Reddit thread. A new link to a document that is already saved joins it, and nothing is downloaded again. A new link to a document you deleted doesn't bring it back. Earlier versions downloaded such a document again, and a failed download marked it as failed although its text was still in `md/`. Each run looks for documents left like that and counts them as saved again.
+
 To archive tab backups and a folder of local files in one run, as the web page does:
 
 ```sh
