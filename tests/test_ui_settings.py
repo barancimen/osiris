@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -111,6 +112,39 @@ def test_a_new_run_waits_out_a_block_from_the_last_run_and_goes_slower(tmp_path:
     asyncio.run(youtube.run_youtube(store, (2.0, 9.0)))
     assert waits[0] == pytest.approx(1200, abs=5) and waits[1:] == [4.0]
     store.close()
+
+
+def test_a_video_osiris_fails_on_is_left_out_and_several_in_a_row_stop_the_lane(tmp_path: Path, monkeypatch):
+    broken = {"a", "d", "e", "f", "g", "h"}
+
+    def fetch(key):
+        if key[-1] in broken:
+            raise KeyError("captionTracks")
+        return fetched(key)
+
+    store, _ = lane(tmp_path, monkeypatch, fetch, urls=9)
+    with pytest.raises(KeyError):
+        asyncio.run(youtube.run_youtube(store, (2.0, 2.0)))
+    assert [key[-1] for key, _ in store.pending("youtube")] == ["h", "i"]  # the fifth in a row says nothing about it
+    assert store.db.execute("SELECT count(*) FROM urls WHERE reason = 'bug:KeyError' AND status = 'failed'").fetchone()[0] == 5
+    asyncio.run(youtube.run_youtube(store, (2.0, 2.0)))  # and the next run gets past it
+    assert not store.pending("youtube")
+    store.close()
+
+
+def test_a_transcript_with_nothing_in_it_is_a_refusal_of_that_video(monkeypatch):
+    from youtube_transcript_api import _transcripts
+
+    answer = SimpleNamespace(status_code=200, text="", raise_for_status=lambda: None)
+    client = SimpleNamespace(get=lambda *a, **k: answer)
+
+    def listing(_self, video_id):
+        track = _transcripts.Transcript(client, video_id, "https://example.com/timedtext", "English", "en", False, [])
+        return _transcripts.TranscriptList(video_id, {"en": track}, {}, [])
+
+    monkeypatch.setattr(_transcripts.TranscriptListFetcher, "fetch", listing)
+    with pytest.raises(youtube.OneRefused):
+        youtube.fetch("youtube:video:aaaaaaaaaaa")
 
 
 def test_one_video_refused_by_the_bot_check_does_not_stop_the_lane(tmp_path: Path, monkeypatch):

@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 DEFAULT_DELAY = (10.0, 16.0)
 BLOCK_WAIT_MINUTES = 30.0  # after a block, doubling with each block in a row
 BLOCK_LIMIT = 5
+ERROR_LIMIT = 5  # videos in a row that osiris itself fails on before the lane stops
 BLOCK_MEMORY_HOURS = 24.0  # how long a block keeps the lane at BLOCK_SLOWDOWN; also the longest pause
 BLOCK_SLOWDOWN = 2.0
 BLOCK_CLEAR_AFTER = 25  # videos in a row that must go through before a block stops counting towards the next pause
@@ -83,8 +84,9 @@ class Blocked(Exception):
 
 
 class OneRefused(Blocked):
-    """YouTube's bot check refused this video, which can be about the video alone: others go through
-    a second later. It only counts as a block if the next video is refused too."""
+    """YouTube's bot check refused this video, or it sent an answer with nothing in it, which can be
+    about the video alone: others go through a second later. It only counts as a block if the next
+    video is refused too."""
 
 
 class Offline(Exception):
@@ -159,6 +161,7 @@ def fetch_video(video_id: str) -> dict:
     """Runs on the lane's worker thread. {status, reason, meta, body}, or raises Blocked."""
     from youtube_transcript_api import YouTubeTranscriptApi
     from youtube_transcript_api import _errors as errors
+    from xml.etree.ElementTree import ParseError
     import requests
 
     api = YouTubeTranscriptApi(http_client=_session())
@@ -177,6 +180,8 @@ def fetch_video(video_id: str) -> dict:
         if "429" in str(e):
             raise Blocked("http_429") from e
         return {"status": "failed", "reason": "youtube_request_failed"}
+    except (ParseError, requests.exceptions.JSONDecodeError) as e:  # an empty transcript, as it sends when it holds one back
+        raise OneRefused("unreadable_answer") from e
     except requests.RequestException as e:
         raise Offline(type(e).__name__) from e
     except (errors.TranscriptsDisabled, errors.NoTranscriptFound):
@@ -408,7 +413,7 @@ async def run_youtube(store: Store, delay: tuple[float, float] = DEFAULT_DELAY, 
         await asyncio.sleep(left)
     loop = asyncio.get_running_loop()
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="youtube")
-    done = fine = 0
+    done = fine = errors = 0
     suspect = None  # the video the bot check has just refused, until the next one shows if that was only about it
 
     async def pace() -> None:
@@ -450,10 +455,17 @@ async def run_youtube(store: Store, delay: tuple[float, float] = DEFAULT_DELAY, 
                                 "Other lanes carry on", e, wait / 60)
                     await asyncio.sleep(wait)
                     continue
+                except Exception as e:
+                    errors += 1
+                    if errors >= ERROR_LIMIT:  # it isn't about these videos, so the rest stay pending
+                        raise
+                    log.exception("youtube: %s failed, so it's left out", doc_key)
+                    store.record(doc_key, "failed", f"bug:{type(e).__name__}")
                 break
             if res is None:
                 await pace()
                 continue
+            errors = 0
             if suspect:
                 log.info("youtube: the bot check refused %s while other videos go through; "
                          "marked as failed, and retrying failed items tries it again", suspect)
