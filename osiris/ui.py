@@ -77,6 +77,7 @@ NUMBER_FLAGS = (("concurrency", "--concurrency", int, 1), ("per_host", "--per-ho
 BUILT_IN_HOST_LIMIT = "scholar.google.*"  # `osiris run` always has a rule for this one, so it's edited rather than removed
 DEFAULT_CONFIG = {
     "backups": [], "local": [], "tweets": [], "chats": [], "last_run": None,  # when the latest archive run started and ended
+    "round": None,  # what each row of By source had saved before the latest archive run, and what the run added (see Round)
     "options": {"lanes": list(LANES), "forum_lanes_offered": True, "ocr": True, "ocr_lang": "eng", "refresh": "", "retry_failed": False,
                 "review_after": True, "cookies": "", "user_agent": "", "user_agent_edit": False, "render": False,
                 "chrome_profile": "", "keep_raw_pdfs": False, "arxiv_fulltext": True, "workers": "",
@@ -392,6 +393,43 @@ class Failures:
                 "run": sum(it["in_run"] for reason in (reasons or by_reason) for it in by_reason.get(reason, ()))}
 
 
+class Round:
+    """How many links each row of By source has saved in the latest archive run: what its Saved column holds
+    now, less what it held when the run started, so the two go up together. When the run ends the numbers
+    stay as they are until the next one starts, whatever fixes and deleting do to Saved. They're kept in
+    ui.json, so they outlast the page's server."""
+
+    def __init__(self, out: Path):
+        self.out = out
+        kept = load_config(out)["round"] or {}
+        self.before: dict[str, int] | None = kept.get("before")
+        self.added: dict[str, int] | None = kept.get("added")  # None while the run goes on
+
+    def start(self) -> None:
+        self.before, self.added = self._saved(_lane_table(self.out)), None
+        self._keep()
+
+    def finish(self) -> None:
+        self.added = self.count(_lane_table(self.out))
+        self._keep()
+
+    def count(self, table: dict) -> dict[str, int] | None:
+        """By row, from the table the page shows; None if no run has been counted yet."""
+        if self.added is not None or self.before is None:
+            return self.added
+        return {row: max(n - self.before.get(row, 0), 0) for row, n in self._saved(table).items()}
+
+    @staticmethod
+    def _saved(table: dict) -> dict[str, int]:
+        rows = {**table["lanes"], "scholar": table["scholar"], "arxiv_fulltext": table["arxiv_full_text"]}
+        return {row: counts.get("ok", 0) for row, counts in rows.items()}
+
+    def _keep(self) -> None:
+        config = load_config(self.out)
+        config["round"] = {"before": self.before, "added": self.added}
+        _save_config(self.out, config)
+
+
 def _iso(moment: float) -> str:
     return datetime.fromtimestamp(moment, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -424,6 +462,8 @@ def load_config(out: Path) -> dict:
         config["local"] += [str(p) for p in saved["saved"] if str(p) not in config["local"]]
     if isinstance(saved.get("last_run"), dict):
         config["last_run"] = saved["last_run"]
+    if isinstance(saved.get("round"), dict):
+        config["round"] = saved["round"]
     options = saved.get("options", {})
     if options.get("youtube_delay") not in ("", None) and "youtube_delay_min" not in options:  # one number, before the range
         try:
@@ -669,6 +709,7 @@ async def state(request: web.Request) -> web.Response:
     table = _lane_table(out)
     return web.json_response({
         **table,
+        "saved_this_round": app["round"].count(table),
         "review": counts,
         "job": {"name": job.name, "step": job.step, "state": job.state, "active": job.active, "count": job.count,
                 "since": since, "lines": lines, "started": job.started, "finished": job.finished,
@@ -1829,6 +1870,7 @@ def make_app(out: str | os.PathLike, search_index: bool = False) -> web.Applicat
     app["job"] = Job(out)
     app["index"] = Index(out) if search_index else None  # off unless asked for: it takes disk and CPU
     app["failures"] = Failures(out)
+    app["round"] = Round(out)
     app["titles_stop"] = threading.Event()
     review.connect(out).close()
 
@@ -1836,6 +1878,8 @@ def make_app(out: str | os.PathLike, search_index: bool = False) -> web.Applicat
         job = app["job"]
         if job.name in FETCHING_JOBS:
             app["failures"].note_run(job.started, job.finished)
+        if job.name == "Archive":  # fixes start by themselves after a run, and would wipe its numbers
+            app["round"].start() if job.finished is None else app["round"].finish()
         if app["index"]:
             app["index"].wanted.set()
         if job.finished is not None:  # it has just ended: once its task is done, see to fixes asked for meanwhile

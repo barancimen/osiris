@@ -114,6 +114,7 @@ th { text-align: right; font-weight: 500; color: var(--muted); font-size: 13.5px
 td { text-align: right; padding: 1px 0 1px 13px; border-top: 1px solid var(--line); }
 th:first-child, td:first-child { text-align: left; padding-left: 0; }
 td.zero { color: var(--line-strong); }
+#lanes { overflow-x: auto; }
 #log, #detail { background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; font: 10px/1.35 var(--mono); padding: 5px 8px; height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 #detail { height: 340px; }
 #detail-box { margin-top: 6px; padding-top: 0; border-top: 0; }
@@ -238,6 +239,8 @@ mark.here { background: var(--warn); color: var(--panel); box-shadow: 0 0 0 1px 
   #jobline { display: none; }
 }
 @media (max-width: 560px) {
+  #lanes th, #lanes td { padding-left: 7px; }
+  #lanes th:first-child, #lanes td:first-child { padding-left: 0; }
   .numbers { grid-template-columns: minmax(0, 1fr); }
   .fields { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .field-controls { margin-bottom: 4px; }
@@ -393,6 +396,7 @@ const HELP = {
   "to-review": "Documents that might be garbled and not decided yet. Review on the Documents tab lists them first.",
   "status-pending": "Not processed yet.",
   "status-ok": "Saved, with a good amount of text.",
+  "saved-this-round": "How many of the links under Saved were added by the archive run going on now, or by the latest one if none is. Both numbers go up together.",
   "status-thin": "Saved, but with very little text. Often a login wall, a cookie banner, or a page that needs JavaScript.",
   "status-failed": "No text could be saved.",
   "status-skipped": "Left alone on purpose, like chat links, social media profiles and image files.",
@@ -602,8 +606,8 @@ function renderArchive() {
             onclick: guarded(() => api("/api/llm-summary/cancel", {}).then(tick))}, "\u00d7"))),
       Detail.box()),
     Cleanup.card(),
-    Failures.card(),
     h("div", {class: "card"}, h("h2", {}, "By source"), h("p", {class: "hint", style: "margin-bottom:4px"}, "Choose a row, or a number in it, to see the links."), h("div", {id: "lanes"})),
+    Failures.card(),
     h("p", {class: "hint", id: "keys"}),
   );
   for (const key of ["backups", "local", "tweets", "chats"]) for (const p of config[key]) scanFolder(key, p);
@@ -805,12 +809,18 @@ function renderState(s) {
     const names = Object.keys(lanes).sort((a, b) => (a === "skip") - (b === "skip") || Object.values(lanes[b]).reduce((x, y) => x + y, 0) - Object.values(lanes[a]).reduce((x, y) => x + y, 0));
     laneEl.replaceChildren(names.length ? h("table", {},
       h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Source"),
-        [["Waiting", "pending"], ["Saved", "ok"], ["Thin", "thin"], ["Failed", "failed"], ["Skipped", "skipped"]].map(([c, st]) => h("th", {scope: "col"}, term(c, help("status-" + st)))))),
+        [["Waiting", "status-pending"], ["Saved", "status-ok"], ["Saved this round", "saved-this-round"], ["Thin", "status-thin"], ["Failed", "status-failed"], ["Skipped", "status-skipped"]]
+          .map(([c, tip]) => h("th", {scope: "col"}, term(c, help(tip)))))),
       h("tbody", {}, names.flatMap(n => {
         const row = (key, name, counts, tip, style) => h("tr", {class: "fail-row", onclick: () => SourceList.open(key, name, tip, counts)},
           h("td", {style}, h("button", {class: "fail-name", title: tip}, name)),
-          SOURCE_TABS.map(([st]) => { const v = counts[st] || 0; return h("td", {class: v ? "" : "zero", title: v ? help("status-" + st) : "",
-            onclick: e => { if (v) { e.stopPropagation(); SourceList.open(key, name, tip, counts, st); } }}, fmt(v)); }));
+          SOURCE_TABS.flatMap(([st]) => {
+            const cell = (v, tip2, text) => h("td", {class: v ? "" : "zero", title: v ? tip2 : "",
+              onclick: e => { if (v) { e.stopPropagation(); SourceList.open(key, name, tip, counts, st); } }}, text ?? fmt(v));
+            const cells = [cell(counts[st] || 0, help("status-" + st))], round = s.saved_this_round;
+            if (st === "ok") cells.push(cell(round?.[key] || 0, help("saved-this-round"), round ? undefined : "–"));  // –: no run counted yet
+            return cells;
+          }));
         const rows = [row(n, n === "arxiv" ? "arXiv abstracts" : LANE_LABEL[n] || n, lanes[n], LANE_HELP[n])];
         if (n === "arxiv" && Object.keys(s.arxiv_full_text).length) rows.push(row("arxiv_fulltext", "arXiv full text", s.arxiv_full_text, help("arxiv-full-text-row")));
         if (n === "generic" && Object.keys(s.scholar).length) rows.push(row("scholar", "Google Scholar", s.scholar, help("scholar-row"), "padding-left:22px"));
