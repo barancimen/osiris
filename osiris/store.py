@@ -248,11 +248,12 @@ def with_folders(raw: bytes, paths: Iterable[str]) -> bytes:
 
 
 def parse_doc(raw: str) -> tuple[dict, str]:
-    """(front matter, body) of a stored document's text."""
+    """(front matter, body) of a stored document's text. Its lines end at line feeds alone: a value can
+    hold other characters that str.splitlines breaks at, such as U+2028, as write_doc saves them."""
     meta: dict = {}
     if raw.startswith("---\n"):
         header, _, body = raw[4:].partition("\n---\n")
-        for line in header.splitlines():
+        for line in header.split("\n"):
             key, _, value = line.partition(": ")
             meta[key] = json.loads(value)
     else:

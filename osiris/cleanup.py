@@ -61,7 +61,7 @@ def _split(raw: str) -> tuple[str, dict, str]:
     if raw.startswith("---\n") and (end := raw.find("\n---\n", 3)) >= 0:
         head = raw[:end + 5]
         meta = {}
-        for line in head[4:-5].splitlines():
+        for line in head[4:-5].split("\n"):  # as store.parse_doc reads it
             key, _, value = line.partition(": ")
             meta[key] = json.loads(value)
         return head, meta, raw[end + 5:].strip()
@@ -71,8 +71,8 @@ def _split(raw: str) -> tuple[str, dict, str]:
 def _join(head: str, title: str | None, body: str) -> str:
     """The document as Store.write_doc writes it, with only the title line replaced."""
     if title is not None:
-        head = "".join(f"title: {json.dumps(title, ensure_ascii=False)}\n" if line.startswith("title: ") else line
-                       for line in head.splitlines(keepends=True))
+        head = "\n".join(f"title: {json.dumps(title, ensure_ascii=False)}" if line.startswith("title: ") else line
+                         for line in head.split("\n"))
     return (head + "\n" if head else "") + body + "\n"
 
 

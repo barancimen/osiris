@@ -171,3 +171,20 @@ def test_interrupted_bookkeeping_is_finished(archive):
     assert dict(store.db.execute("SELECT doc_id, chars FROM urls"))[did] == len(body(store, did))
     assert review.scan(store, out)["text_changed"] == 0
     assert decisions(out)[did] == "bad"
+
+
+@pytest.mark.parametrize("mark", ["\u2028", "\u2029", "\x85"])
+def test_a_line_break_character_in_a_title_stops_nothing(tmp_path: Path, mark: str):
+    """A header line ends only at a line feed: str.splitlines breaks at these too, which cut the title in two."""
+    title = f"One{mark}Eﬃcient"
+    store = Store(tmp_path / "data")
+    did = old_doc(store, "https://example.com/a", {"source": "html", "title": title},
+                  "Ordinary text with nothing to repair in it, long enough to count as a document. " * 4)
+    assert store.read_doc(did)[0]["title"] == title
+    review.scan(store, store.out)
+    cleanup.clean_archive(store)
+    meta, _ = store.read_doc(did)
+    assert "Efficient" in meta["title"] and meta["fetched_at"] == "2026-01-02T03:04:05Z"
+    store.write_doc("https://example.com/a", {"url": "https://example.com/a", "title": title}, "text " * 100)
+    assert store.read_doc(did)[0]["url"] == "https://example.com/a"
+    store.close()
