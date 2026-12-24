@@ -8,6 +8,7 @@ per IP without a key (~1,000 requests, 50 DOIs each); set OPENALEX_API_KEY for y
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -90,8 +91,10 @@ async def _from_scry(client: ScryClient, dois: list[str]) -> dict[str, dict]:
     return found
 
 
-async def _from_openalex(session: aiohttp.ClientSession, dois: list[str], contact: str | None) -> dict[str, dict]:
+async def _from_openalex(session: aiohttp.ClientSession, dois: list[str], contact: str | None) -> tuple[dict[str, dict], set[str]]:
+    """(the papers it has, the DOIs it gave no answer about)."""
     found = {}
+    unanswered: set[str] = set()
     for i in range(0, len(dois), OPENALEX_BATCH):
         params = {"filter": "doi:" + "|".join(dois[i : i + OPENALEX_BATCH]), "per-page": str(OPENALEX_BATCH),
                   "select": "doi,display_name,publication_year,authorships,abstract_inverted_index,primary_location"}
@@ -103,10 +106,14 @@ async def _from_openalex(session: aiohttp.ClientSession, dois: list[str], contac
             async with session.get(OPENALEX_URL, params=params, timeout=aiohttp.ClientTimeout(total=60)) as resp:
                 if resp.status == 429:
                     log.warning("doi: OpenAlex daily budget used up; set OPENALEX_API_KEY for your own")
+                    unanswered.update(dois[i:])
                     break
+                if resp.status >= 500:
+                    raise ValueError(f"HTTP {resp.status}")
                 data = await resp.json(content_type=None)
-        except (aiohttp.ClientError, ValueError) as e:
-            log.warning("doi: OpenAlex request failed: %s", e)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            log.warning("doi: OpenAlex request failed: %s", e or type(e).__name__)
+            unanswered.update(dois[i : i + OPENALEX_BATCH])
             continue
         for w in data.get("results") or []:
             if not w.get("doi") or not w.get("display_name"):
@@ -117,7 +124,7 @@ async def _from_openalex(session: aiohttp.ClientSession, dois: list[str], contac
                 "authors": ", ".join((a.get("author") or {}).get("display_name") or "" for a in w.get("authorships") or []),
                 "abstract": _abstract(w.get("abstract_inverted_index")), "venue": source.get("display_name"),
             }
-    return found
+    return found, unanswered
 
 
 async def run_doi_pass(store: Store, contact: str | None, candidates: list[tuple[str, int, str]] | None = None) -> None:
@@ -131,6 +138,7 @@ async def run_doi_pass(store: Store, contact: str | None, candidates: list[tuple
     log.info("generic: doi pass: %d failed/thin paper links, %d DOIs", len(candidates), len(dois))
 
     papers: dict[str, tuple[dict, str]] = {}
+    unanswered: set[str] = set()
     async with aiohttp.ClientSession() as session:
         key = load_key()
         if key:
@@ -140,8 +148,10 @@ async def run_doi_pass(store: Store, contact: str | None, candidates: list[tuple
                 log.error("doi: Scry lookup failed: %s", e)
         missing = [d for d in dois if d not in papers]
         if missing:
-            papers.update((d, (p, "openalex")) for d, p in (await _from_openalex(session, missing, contact)).items())
-    log.info("generic: doi pass: %d of %d DOIs found", len(papers), len(dois))
+            found, unanswered = await _from_openalex(session, missing, contact)
+            papers.update((d, (p, "openalex")) for d, p in found.items())
+    log.info("generic: doi pass: %d of %d DOIs found%s", len(papers), len(dois),
+             f"; {len(unanswered)} are looked up again in the next run" if unanswered else "")
 
     for url, prev, doi in candidates:
         if doi in papers:
@@ -152,5 +162,6 @@ async def run_doi_pass(store: Store, contact: str | None, candidates: list[tuple
                 ok = bool(paper["abstract"]) and chars >= extract.MIN_CHARS
                 store.record(url, "ok" if ok else "thin", None if ok else "no_abstract", chars=chars,
                              final_url=meta["final_url"])
-        store.mark_tried(url, "doi")
+        if doi not in unanswered:
+            store.mark_tried(url, "doi")
     store.commit()
