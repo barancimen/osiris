@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from osiris import github, reddit
+from osiris import github, reddit, singlefile
 from osiris.route import doc_id, route
 from osiris.store import Store
 
@@ -166,3 +166,49 @@ def test_a_thread_saved_without_its_comments_gets_them_later(store: Store, monke
     archives.scry = 3
     asyncio.run(reddit.run_reddit(store))
     assert store.read_doc(did)[1].count("**u/ann**") == 3 and not store.done_without("reddit", reddit.WITH_COMMENTS)
+
+
+# -- pages of a GitHub repo that you saved yourself --------------------------------------------------
+
+def page(store: Store, n: int, words: int) -> str:
+    """Import a saved page of issue n, this many words long."""
+    res = {"text": f"issue{n} " * words, "url": f"https://github.com/Own/Repo/issues/{n}", "singlefile": True, "saved_at": None, "title": f"Issue {n}"}
+    outcome = singlefile._store_page(store, Path(f"{n}.html"), f"{n}" * 40, res)
+    store.mark_imported(f"{n}" * 40, f"{n}.html", res["url"])
+    store.commit()
+    return outcome
+
+
+def titles(store: Store) -> dict[str, str]:
+    """{link: the title of its document}"""
+    return {url: store.read_doc(did)[0]["title"] for did, _, urls in store.done_docs() for url in urls}
+
+
+def test_each_saved_page_of_a_repo_has_its_own_document(store: Store):
+    save(store, REPO)
+    store.add([route("https://github.com/own/repo/issues/1?utm_source=x")])  # leads to the README, until the page is saved
+    assert [page(store, 1, 200), page(store, 2, 100), page(store, 3, 900), page(store, 1, 50)] \
+        == ["saved", "saved", "saved", "kept existing, it has more text"]
+    assert titles(store) == {REPO: "T", "https://github.com/own/repo/issues/1?utm_source=x": "Issue 1",
+                             "https://github.com/Own/Repo/issues/2": "Issue 2", "https://github.com/Own/Repo/issues/3": "Issue 3"}
+    assert store.add([route("https://github.com/own/repo/issues/2")]) == (0, 1) and not store.pending("github")
+
+
+def test_the_readme_stays_when_its_only_link_was_to_a_page_you_saved(store: Store):
+    save(store, ISSUE)
+    page(store, 5, 100)
+    assert sorted(titles(store).values()) == ["Issue 5", "T"]
+
+
+def test_pages_an_earlier_version_filed_as_their_repo_are_read_again(store: Store):
+    page(store, 1, 100)
+    store.db.execute("DELETE FROM urls")
+    url = "https://github.com/Own/Repo/issues/1"
+    store.write_doc("github:own/repo", {"url": url, "title": "Issue 3"}, "issue3 " * 900)  # the longest of three
+    store.record_import(url, "github:own/repo", route(url).dedup_key, "ok", None, 6000, url)
+    store.mark_imported("3" * 40, "3.html", "https://github.com/Own/Repo/issues/3")
+    assert singlefile._filed_as_their_repo(store) == {"1" * 40, "3" * 40}
+    page(store, 1, 100)
+    page(store, 3, 900)
+    assert singlefile._filed_as_their_repo(store) == set()
+    assert sorted(titles(store).values()) == ["Issue 1", "Issue 3", "Issue 3"]  # nothing is thrown away

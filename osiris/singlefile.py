@@ -5,7 +5,8 @@ SingleFile records where a page came from in a comment at the top of the file. T
 through the same dedup as `osiris run`: a page already in the manifest is upgraded when the
 saved copy has more text, and a URL imported here is never queued for fetching afterwards.
 Saved pages are often logged-in or paywalled ones no fetcher can reach, so URLs that `osiris
-run` skips on purpose (chat apps, GitHub, X profiles) are stored too.
+run` skips on purpose (chat apps, GitHub accounts, X profiles) are stored too. A page inside a
+GitHub repo, such as an issue, has a document of its own, though links to it share the repo's.
 
 The files are mostly inlined CSS and images (a 20 MB page can hold 100 KB of text), which are
 cut with regexes before parsing to keep extraction fast and memory flat.
@@ -20,11 +21,13 @@ import logging
 import os
 import re
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import extract
-from .route import route
+from .route import Route, route
 from .store import DONE, Store
 
 log = logging.getLogger(__name__)
@@ -190,6 +193,27 @@ def saved_page_to_doc(path: str) -> dict:
     return {**doc, "url": url, "singlefile": bool(header), "saved_at": _saved_at(header.group(2)) if header else None}
 
 
+def _repo_of(r: Route) -> str | None:
+    """The address of the GitHub repo this page is inside, such as an issue or a file. None for the
+    repo's own front page, and for pages anywhere else."""
+    parts = [part for part in urlsplit(r.url).path.split("/") if part]
+    return f"https://github.com/{parts[0]}/{parts[1]}" if (r.doc_key or "").startswith("github:") and len(parts) > 2 else None
+
+
+def _filed_as_their_repo(store: Store) -> set[str]:
+    """The saved pages inside a repo that an earlier version stored as the repo's document, one in place
+    of another. They're read again, so that each gets a document of its own."""
+    found = set()
+    for sha, url in store.db.execute("SELECT sha1, url FROM imported_files WHERE url LIKE '%github.com/%'").fetchall():
+        r = route(url)
+        if r and _repo_of(r) and store.db.execute(
+                "SELECT 1 FROM urls WHERE doc_key = ? AND lane = 'singlefile' AND status IN ('ok', 'thin')", (r.doc_key,)).fetchone() \
+                and not store.db.execute("SELECT 1 FROM urls WHERE (dedup_key = ? AND doc_key != ?) OR doc_key = ?",
+                                         (r.dedup_key, r.doc_key, f"file:{sha}")).fetchone():
+            found.add(sha)
+    return found
+
+
 def _store_page(store: Store, path: Path, sha: str, res: dict) -> str:
     """Write the document unless the archive already has a better one; returns the outcome."""
     text, saved_url = res["text"], res["url"]
@@ -199,9 +223,14 @@ def _store_page(store: Store, path: Path, sha: str, res: dict) -> str:
         url = key = None
         row = None
     else:
-        row = store.find_url(r)
+        repo = _repo_of(r)
+        row = store.find_url(replace(r, doc_key=None) if repo else r)
         url = row["url"] if row else r.url
-        key = (row and row["doc_key"]) or r.doc_key or r.url
+        key = url if repo else (row and row["doc_key"]) or r.doc_key or r.url
+        if row and row["doc_key"] != key:  # a link to this page, which has led to the repo's document until now
+            if row["status"] in DONE:
+                store.add([route(repo)])  # so that document still has a link when this one leaves it
+            row = None
     if key is None:
         url, key = f"file:{sha[:16]}/{path.name}", f"file:{sha}"
     if row and row["status"] in DONE and (row["chars"] or 0) >= len(text):
@@ -238,7 +267,7 @@ def html_files(paths: list[Path]) -> list[Path]:
 async def run_import(store: Store, paths: list[Path], pool: extract.WorkerPool, workers: int) -> None:
     files = html_files(paths)
     log.info("%d HTML files found", len(files))
-    imported = store.imported_files()
+    imported = store.imported_files() - _filed_as_their_repo(store)
     # web pages an earlier version read from a folder of local files: they keep that document
     local = {key for (key,) in store.db.execute("SELECT doc_key FROM urls WHERE lane = 'localfile'")}
     slots = asyncio.Semaphore(workers + 1)

@@ -336,7 +336,7 @@ Each URL goes to the cheapest source that actually returns its text.
 
 `skip` covers GitHub user, organization and site pages, other YouTube pages (search, feeds, Watch Later, Liked), unreadable local files, links to chats (ChatGPT, Claude, Gemini, DeepSeek, Grok), X profiles and searches, media files and local hosts. [Skipped](#skipped) lists each reason.
 
-All links into one GitHub repo share one document, so a link to a file or issue stores the repo's README, not that file or issue.
+All links into one GitHub repo share one document, so a link to a file or issue stores the repo's README, not that file or issue. To keep an issue or a file, [save its page](#saved-pages).
 
 Earlier versions saved a Reddit thread without its comments when they couldn't be fetched, and marked a repo `no_readme` when only its README couldn't be. The next run looks for such documents, asks for what's missing and replaces a document only if it gets more. Each is looked up until its source answers, and then not again.
 
@@ -625,7 +625,8 @@ The `.html` and `.htm` files in the web page's local folders are stored as saved
 
 - **URL and date:** these come from the comment SingleFile writes at the top of the file, and the date becomes `fetched_at`. A file without that comment, such as a page a browser saved, is stored under a `file:` key of its own, since a site can give many pages the same canonical link. Its canonical link is kept as its `url`.
 - **Dedup:** URLs go through the same dedup as `osiris run`, and imported URLs are never queued for fetching. A saved copy replaces a failed or pending entry, and replaces an archived document only when it has more text. Complete Stack Exchange, Reddit, Hacker News and LessWrong documents are always kept.
-- **Skipped sites:** URLs `osiris run` skips on purpose, such as GitHub, chat apps and X profiles, are stored, since you saved them deliberately.
+- **GitHub:** a saved page of an issue, a file or anything else inside a repo has a document of its own. The repo's README keeps its document, and links to pages you haven't saved lead to it. Earlier versions stored all saved pages of a repo as one document and kept only the longest. The next import reads those files again and stores each one, if they're still in your folders.
+- **Skipped sites:** URLs `osiris run` skips on purpose, such as GitHub accounts, chat apps and X profiles, are stored, since you saved them deliberately.
 - **Re-running:** files are tracked by content hash, so only new or changed files are read. Files that failed are tried again.
 - **Cleaning:** inlined CSS, scripts and images are cut before parsing, as are elements SingleFile marked hidden. Saved shadow DOM is kept.
 - **X pages:** these are read from X's own tweet markup, so a saved conversation keeps every tweet with its author and date, and any X Article.
