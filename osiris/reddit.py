@@ -8,7 +8,8 @@ need Reddit's approval. Two archives cover nearly every post:
 - Arctic Shift (arctic-shift.photon-reddit.com), a public research archive, no key
 
 A post missing from one source is looked up in the other, and so is a comment tree
-that comes back empty although the post has comments.
+that comes back empty although the post has comments. A post whose comments a source
+couldn't be asked for waits for the next run rather than be saved without them.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 
 import aiohttp
 
+from .route import doc_id
 from .scry import ScryClient, ScryError, load_key
 from .store import Store
 
@@ -30,6 +32,8 @@ log = logging.getLogger(__name__)
 POST_ID_RE = re.compile(r"^[a-z0-9]{1,12}$")
 DELETED = {"[deleted]", "[removed]", ""}
 UA = "osiris/0.1 (one-off archive of saved Reddit threads)"
+WITH_COMMENTS = "comments"  # in the manifest's `tried`: every source that was asked for its comments answered
+COUNT_RE = re.compile(r"^\*\*r/.* points · (\d+) comments$", re.M)  # the line thread_markdown puts under the title
 
 
 @dataclass
@@ -207,11 +211,29 @@ def thread_markdown(post: Post) -> tuple[dict, str]:
     return meta, "\n".join(lines)
 
 
+def _saved_without_comments(store: Store) -> list[str]:
+    """Threads that have comments and were saved with none, as earlier versions did when no source
+    could be asked for them. Each saved thread is looked at once."""
+    found = []
+    for key, _ in store.done_without("reddit", WITH_COMMENTS):
+        doc = store.read_doc(doc_id(key))
+        count = COUNT_RE.search(doc[1]) if doc else None
+        if count and int(count.group(1)) and "\n## Comments (" not in doc[1]:
+            found.append(key)
+        else:
+            store.mark_tried(key, WITH_COMMENTS)
+    store.commit()
+    return found
+
+
 async def run_reddit(store: Store) -> None:
-    pending = store.pending("reddit")
-    if not pending:
+    waiting = {key for key, _ in store.pending("reddit")}
+    bare = _saved_without_comments(store)  # these keep what they have unless their comments turn up
+    if bare:
+        log.info("reddit: %d threads were saved without their comments, so they're looked up again", len(bare))
+    ids = sorted({pid for key in (*waiting, *bare) if POST_ID_RE.match(pid := key.split(":", 1)[1])})
+    if not ids:
         return
-    ids = sorted({key.split(":", 1)[1] for key, _ in pending if POST_ID_RE.match(key.split(":", 1)[1])})
 
     async with aiohttp.ClientSession(headers={"User-Agent": UA}) as session:
         sources = [ArcticShiftSource(session)]
@@ -240,20 +262,27 @@ async def run_reddit(store: Store) -> None:
 
         async def archive(pid: str) -> None:
             post, first = found[pid]
-            used = first.name
+            key, used, unanswered = f"reddit:{pid}", first.name, False
             for source in [first, *(s for s in sources if s is not first)]:
                 try:
                     post.comments = await source.comments(post)
                 except SourceError as e:
                     log.warning("reddit/%s: comments of %s failed: %s", source.name, pid, e)
+                    unanswered = True
                     continue
                 used = source.name if source is first else f"{first.name}+{source.name}"
                 if post.comments or post.num_comments == 0:
+                    unanswered = False
                     break  # an empty tree for a post with comments: ask the next source
+            if unanswered:
+                log.warning("reddit: the comments of %s couldn't be fetched, so the next run tries again", pid)
+                return
             meta, body = thread_markdown(post)
-            meta["source"] = f"reddit:{used}"
-            chars = store.write_doc(f"reddit:{pid}", meta, body)
-            store.record(f"reddit:{pid}", "ok", chars=chars, final_url=meta["url"], http_status=200)
+            if key in waiting or len(body) > len(store.read_doc(doc_id(key))[1]):  # its own text may be gone by now
+                meta["source"] = f"reddit:{used}"
+                chars = store.write_doc(key, meta, body)
+                store.record(key, "ok", chars=chars, final_url=meta["url"], http_status=200)
+            store.mark_tried(key, WITH_COMMENTS)
 
         results = await asyncio.gather(*(archive(pid) for pid in found), return_exceptions=True)
         for pid, result in zip(found, results):
@@ -261,6 +290,10 @@ async def run_reddit(store: Store) -> None:
                 log.error("reddit: %s failed", pid, exc_info=result)
         if not unresolved:
             for pid in ids:
-                if pid not in found:
+                if pid in found:
+                    continue
+                if f"reddit:{pid}" in waiting:
                     store.record(f"reddit:{pid}", "failed", "not_found")  # deleted before any archive saw it
+                else:
+                    store.mark_tried(f"reddit:{pid}", WITH_COMMENTS)
         store.commit()

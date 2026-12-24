@@ -26,6 +26,7 @@ TOKEN_ENV = "GITHUB_TOKEN"
 CONCURRENCY = 5
 MAX_ATTEMPTS = 3
 MAX_GIST_FILE = 2**20
+README_CHECKED = "readme"  # in the manifest's `tried`: GitHub answered when asked for this repo's README
 MAX_NOTEBOOK = 64 * 2**20  # nearly all of it is outputs, which are dropped
 DATA_URI_RE = re.compile(r"data:[a-z]+/[a-z0-9.+-]+(?:;[a-z0-9=-]+)*,[^\"'\s>)]{256,}", re.I)
 
@@ -122,12 +123,19 @@ class GitHub:
         return status, body
 
 
+def _unanswered(status: int) -> bool:
+    """Whether GitHub said nothing about what was asked for: no answer, an error of its own, or a refusal."""
+    return status == 0 or status >= 500 or status in (401, 403, 429)
+
+
 async def _fetch_repo(gh: GitHub, name: str) -> tuple[int, dict | None, str | None]:
     status, body = await gh.get(f"{API}/repos/{name}")
     if status != 200:
         return status, None, None
     repo = json.loads(body)
     status, readme = await gh.get(f"{API}/repos/{repo['full_name']}/readme", raw=True)
+    if _unanswered(status):  # not a repo without a README, which is a 404
+        return status, None, None
     return 200, repo, readme if status == 200 else None
 
 
@@ -143,21 +151,34 @@ async def _fetch_gist(gh: GitHub, gist_id: str) -> tuple[int, dict | None, dict[
         limit = MAX_NOTEBOOK if is_notebook else MAX_GIST_FILE
         if f.get("truncated") and f.get("raw_url") and (f.get("size") or 0) <= limit:
             raw_status, raw = await gh.get(f["raw_url"], raw=True)
+            if _unanswered(raw_status):
+                return raw_status, None, {}
             content = raw if raw_status == 200 else content
         if content:
             contents[name] = DATA_URI_RE.sub("", notebook_text(content) if is_notebook else content)
     return 200, gist, contents
 
 
+def _no_readme_unchecked(store: Store) -> list[tuple[str, str]]:
+    """(doc_key, url) of repos saved as having no README, which earlier versions also said of a repo
+    whose README couldn't be fetched. Each is looked up once more."""
+    return [(key, url) for key, url in store.thin_for("github", "no_readme", README_CHECKED) if key.startswith("github:")]
+
+
 async def run_github(store: Store) -> None:
     pending = store.pending("github")
-    if not pending:
-        return
     token = load_token()
     if not token:
-        log.warning("github: %s not set; leaving %d documents pending", TOKEN_ENV, len(pending))
+        if pending:
+            log.warning("github: %s not set; leaving %d documents pending", TOKEN_ENV, len(pending))
         return
-    log.info("github: %d repos and gists", len(pending))
+    unchecked = dict(_no_readme_unchecked(store))
+    if not pending and not unchecked:
+        return
+    if pending:
+        log.info("github: %d repos and gists", len(pending))
+    if unchecked:
+        log.info("github: %d repos were saved without a README, so they're looked up once more", len(unchecked))
     slots = asyncio.Semaphore(CONCURRENCY)
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "osiris", "X-GitHub-Api-Version": "2022-11-28"}
 
@@ -178,10 +199,18 @@ async def run_github(store: Store) -> None:
                     has_text = bool(readme)
                     source = "github:api"
             except (ValueError, KeyError, TypeError) as e:  # a response that isn't the JSON documented
+                if doc_key in unchecked:
+                    return
                 store.record(doc_key, "failed", f"bad_response:{type(e).__name__}")
                 return
         if gh.unauthorized:
             return
+        if doc_key in unchecked:
+            if doc is None and _unanswered(status):
+                return
+            store.mark_tried(doc_key, README_CHECKED)
+            if not has_text:
+                return  # it really has none, or is gone since: what's saved stays
         if doc is None:
             reason = "not_found" if status == 404 else ("network" if status == 0 else f"http_{status}")
             store.record(doc_key, "failed", reason, http_status=status or None)
@@ -191,11 +220,13 @@ async def run_github(store: Store) -> None:
         ok = has_text and chars >= extract.MIN_CHARS
         store.record(doc_key, "ok" if ok else "thin", None if ok else ("short" if has_text else "no_readme"),
                      chars=chars, http_status=200, final_url=meta.get("final_url"))
+        if kind == "github":
+            store.mark_tried(doc_key, README_CHECKED)
 
     timeout = aiohttp.ClientTimeout(total=120)
     async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
         gh = GitHub(session)
-        await asyncio.gather(*(one(gh, key, url) for key, url in pending))
+        await asyncio.gather(*(one(gh, key, url) for key, url in [*pending, *unchecked.items()]))
         if gh.unauthorized:
             log.error("github: the token was refused (401); unfinished documents stay pending")
     store.commit()

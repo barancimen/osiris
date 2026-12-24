@@ -338,6 +338,8 @@ Each URL goes to the cheapest source that actually returns its text.
 
 All links into one GitHub repo share one document, so a link to a file or issue stores the repo's README, not that file or issue.
 
+Earlier versions saved a Reddit thread without its comments when they couldn't be fetched, and marked a repo `no_readme` when only its README couldn't be. The next run looks for such documents, asks for what's missing and replaces a document only if it gets more. Each is looked up until its source answers, and then not again.
+
 ### Stack Exchange
 
 Threads archived before comments were collected gain them with this command, which updates each thread once:
@@ -465,7 +467,7 @@ Each link has a row in `data/manifest.sqlite`.
 | `http_status` | The site's answer to the download that set the reason. It's empty for failures with no HTTP answer, such as `timeout` or `dns`, and for links marked without being requested, as with `host_down` and with the links marked after a site refused 5 in a row. For failures, only web pages and GitHub record it |
 | `final_url` | Where the download ended up after redirects. Another site there, such as a login or consent page, usually means a login wall or a paywall |
 | `content_type` | What the site said it sent, such as `text/html` or `application/pdf` |
-| `tried` | What has been done to it already, as a list: the fallback passes `impersonate`, `render`, `doi`, `wayback` and `crawl` (see [Generic lane](#generic-lane)), `ocr` (OCR has read it), `fulltext` (arXiv's full text was looked for), `html_checked` and `html_busy` (arXiv's HTML was read, or a run was too busy to read it), `comments` (a Stack Exchange thread was fetched with its comments), `refresh` (a PDF refresh that hasn't finished) and `plain` (the usual download, after a **Fetch again** that tried another way first) |
+| `tried` | What has been done to it already, as a list: the fallback passes `impersonate`, `render`, `doi`, `wayback` and `crawl` (see [Generic lane](#generic-lane)), `ocr` (OCR has read it), `fulltext` (arXiv's full text was looked for), `html_checked` and `html_busy` (arXiv's HTML was read, or a run was too busy to read it), `comments` (a Stack Exchange or Reddit thread was fetched with its comments), `readme` (GitHub answered when asked for the repo's README), `refresh` (a PDF refresh that hasn't finished) and `plain` (the usual download, after a **Fetch again** that tried another way first) |
 | `attempts` | How many times an outcome was recorded for it, over all runs. A fallback pass that fails records nothing, so this isn't the number of downloads |
 | `updated_at` | When an outcome was last recorded. A fallback pass that fails doesn't change it |
 | `chars` | Characters of text saved |
@@ -483,7 +485,7 @@ A waiting document hasn't been fetched or read yet. These are the usual causes.
 - arXiv full text waits until every abstract is in, comes one paper every 15 seconds, and stops for the run if arXiv can't be reached for 5 papers in a row or the Scry dollar limit is reached. The page's **arXiv full text** row counts papers as waiting until their full text has been looked for, though they're saved with their abstract.
 - Stack Exchange questions wait once the day's API quota runs out, 300 calls without `STACKEXCHANGE_KEY`, until the next day.
 - Web pages queued for **Fetch again** in the headless browser wait if the browser can't start.
-- Reddit posts wait while Scry or Arctic Shift can't be reached, arXiv abstracts while arXiv's API is down, and the documents of a lane that crashed until it runs again. The log has the error.
+- Reddit posts wait while Scry or Arctic Shift can't be reached for the post or its comments, arXiv abstracts while arXiv's API is down, and the documents of a lane that crashed until it runs again. The log has the error.
 
 ### Thin
 
@@ -493,7 +495,7 @@ A thin document is saved and exported, but with less than 200 characters of text
 |---|---|
 | `short` | Under 200 characters. For a web page that's usually a login wall, a consent or cookie page, a paywall, a bot check, or a JavaScript app that shows nothing without a browser. For a PDF it's usually a scan with no text layer, which OCR reads |
 | `no_abstract` | The DOI pass found the paper but no abstract, so it has the title and authors only |
-| `no_readme` | A GitHub repo with no README |
+| `no_readme` | A GitHub repo with no README. If only the README couldn't be fetched, the repo counts as failed |
 | `no_transcript` | A YouTube video with no captions. It has the title and channel |
 | `no_videos` | A YouTube playlist or channel that listed no videos |
 

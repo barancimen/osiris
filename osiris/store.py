@@ -463,6 +463,14 @@ class Store:
             (lane, f",{pass_name}"),
         ).fetchall())
 
+    def thin_for(self, lane: str, reason: str, pass_name: str) -> list[tuple[str, str]]:
+        """(doc_key, url) for each document in a lane that's thin for this reason and that this pass hasn't touched."""
+        return self._only(self.db.execute(
+            "SELECT doc_key, MIN(url) FROM urls WHERE lane = ? AND status = 'thin' AND reason = ? AND instr(tried, ?) = 0"
+            " GROUP BY doc_key ORDER BY MIN(rowid)",
+            (lane, reason, f",{pass_name}"),
+        ).fetchall())
+
     def archived_in(self, lane: str, route_fn: Callable[[str], Route | None],
                     fetched_before: str | None = None) -> dict[str, tuple[int, list[str]]]:
         """Finished documents that belong in this lane, whether it fetched them or the generic lane
