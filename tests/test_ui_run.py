@@ -89,3 +89,25 @@ def test_saved_this_round_goes_up_with_saved_and_stays_after_the_run(tmp_path: P
     with_page(tmp_path, first)
     with_page(tmp_path, restarted)
     store.close()
+
+
+def test_a_run_cut_off_with_the_server_keeps_its_number(tmp_path: Path):
+    store = Store(tmp_path)
+    urls = [f"https://example.com/{n}" for n in range(3)]
+    store.add([route(url) for url in urls])
+
+    def save(url: str) -> None:
+        store.record(url, "ok", chars=900)
+        store.commit()
+
+    async def cut_off(_, app):
+        app["round"].start()
+        save(urls[0])  # and the server is gone before the run ends
+
+    async def restarted(client, app):
+        save(urls[1])
+        return (await (await client.get("/api/state")).json())["saved_this_round"]["generic"]
+
+    with_page(tmp_path, cut_off)
+    assert with_page(tmp_path, restarted) == 1
+    store.close()

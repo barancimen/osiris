@@ -404,6 +404,8 @@ class Round:
         kept = load_config(out)["round"] or {}
         self.before: dict[str, int] | None = kept.get("before")
         self.added: dict[str, int] | None = kept.get("added")  # None while the run goes on
+        if self.before is not None and self.added is None:  # the server was cut off during a run, which is over now
+            self.finish()
 
     def start(self) -> None:
         self.before, self.added = self._saved(_lane_table(self.out)), None
