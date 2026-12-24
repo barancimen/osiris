@@ -130,6 +130,10 @@ def connect(out: str | Path) -> sqlite3.Connection:
         db.execute("ALTER TABLE decisions ADD COLUMN method TEXT")
     if "fix" not in {row[1] for row in db.execute("PRAGMA table_info(refetch_kept)")}:  # from before OCR kept it too
         db.execute("ALTER TABLE refetch_kept ADD COLUMN fix TEXT")
+    old = " WHERE method = 'twitterapi' AND applied_at IS NULL"  # queued before that service shut down: its successor does it
+    if db.execute(f"SELECT 1 FROM decisions{old} LIMIT 1").fetchone():
+        db.execute(f"UPDATE decisions SET method = 'getxapi'{old}")
+        db.commit()
     return db
 
 

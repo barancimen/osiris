@@ -4,20 +4,24 @@ A list is accounts.txt at the top of a folder of tweet files (tweetdb.py), or a 
 with --twitter-accounts. Other .txt files in those folders are skipped. Each run of the twitter lane
 takes what is new since the run before, from whichever of these is turned on:
 
-1. twitterapi.io, when TWITTERAPI_IO_KEY is set: the account's timeline, replies included, newest
-   first, 20 tweets a page, read the way fetch_tweets.py reads it. It bills per tweet, so each page is
-   saved before the next is asked for, a walk stops where the last finished walk began, a walk
-   that was cut short carries on from its last page and then takes what has been posted since,
-   and a run stops once it has spent about --twitterapi-max-dollars.
-2. Scry, when it has a key: the tweets its archive holds for the account, some of them deleted
+1. Scry, when it has a key: the tweets its archive holds for the account, some of them deleted
    since, oldest first. Tweets already saved aren't asked for again, and a run stops asking once
    Scry has cost --scry-tweets-max-dollars.
+2. GetXAPI, when GETXAPI_KEY is set, for the rest: first every account's timeline, replies and
+   retweets included, newest first, down to where the last finished walk began or as far back as X
+   shows it (about 3,200 tweets), then a search for everything older. It bills per request, so each
+   page is saved before the next is asked for, and a run stops once it has spent about
+   --getxapi-max-dollars. The next run carries on from there.
 
-With both on, twitterapi.io goes first and Scry adds what it has beyond that. With Scry alone, what
-it holds of an account is whatever it happened to see, so it's also asked to collect the account:
-it then walks back through the account's latest 3,200 or so tweets in its own time and looks again
-every day, and later runs take what that adds. With neither, the accounts are skipped. How far each
-account has got is kept in the manifest's twitter_accounts table.
+The search goes by tweet id (max_id), not by cursor: GetXAPI warns that X's own cursors repeat
+themselves or stop early some ten pages into a search. X's search leaves out retweets older than a
+week or so. Scry has those, often with the original cut short, so with both on they're looked up
+whole on GetXAPI by their ids.
+
+With Scry alone, what it holds of an account is whatever it happened to see, so it's also asked to
+collect the account: it then walks back through the account's latest 3,200 or so tweets in its own
+time and looks again every day, and later runs take what that adds. With neither, the accounts are
+skipped. How far each account has got is kept in the manifest's twitter_accounts table.
 """
 
 from __future__ import annotations
@@ -34,7 +38,8 @@ import aiohttp
 
 from .scry import ScryError, sql_list
 from .store import Store, now_iso
-from .twitter import KEY_ENV, PAGE_DELAY, Saver, ScryTweets, _api_get, _from_scry, scry_names
+from .twitter import (BATCH, GETX_ERRORS, KEY_ENV, LOOKUP_NANODOLLARS, GetxApi, GetxError, Saver, ScryTweets, _from_scry,
+                      getx_tweets, scry_names)
 
 log = logging.getLogger(__name__)
 
@@ -43,9 +48,13 @@ LIST_MAX_BYTES = 1 << 20  # a longer file isn't a list of usernames
 LINE = re.compile(r"(?:(?:https?://)?(?:www\.|mobile\.)?(?:x|twitter)\.com/)?@?([A-Za-z0-9_]{1,15})/?(?:\?\S*)?", re.I)
 NOT_ACCOUNTS = {"home", "i", "search", "explore", "settings", "notifications", "messages", "compose", "intent",
                 "share", "hashtag", "login", "signup"}  # x.com's own pages
-STATE = ("checked_at", "api_newest", "api_cursor", "api_top", "scry_after", "scry_count")
+STATE = ("checked_at", "api_newest", "api_cursor", "api_top", "api_low", "old_below", "old_above", "scry_after", "scry_count")
 API_DOLLARS = 5.0
-TWEET_NANODOLLARS = 150_000  # twitterapi.io: $0.15 per 1,000 tweets, and a request costs at least one tweet
+TIMELINE = "/twitter/user/tweets_and_replies"
+TIMELINE_NANODOLLARS = 1_000_000  # GetXAPI: $0.001 a page of up to 20 tweets, whatever is on it
+SEARCH = "/twitter/tweet/advanced_search_v2"  # not advanced_search, which turned away 95% of requests in December 2026
+SEARCH_NANODOLLARS = 1_500_000  # $0.0015 a page of up to 20
+CUT = re.compile(r"…(\s*https://t\.co/\w+)?\s*$")  # how a text that Scry has only the beginning of ends
 PROGRESS_EVERY = 30.0  # seconds between lines saying how far a long walk has got
 SCRY_HANDLES = 200  # usernames looked up at once
 SCRY_PAGE = 1000  # tweet ids listed at once: about 25 KB, inside what Scry lets out per query
@@ -127,25 +136,57 @@ def _remember(store: Store, handle: str, **fields) -> None:
                      (*fields.values(), handle.lower()))
 
 
-# -- twitterapi.io -------------------------------------------------------------------------------
+# -- GetXAPI -------------------------------------------------------------------------------------
 
 class Budget:
-    """What a run may spend on twitterapi.io, counted from its prices: the service doesn't say."""
+    """What a run may spend on accounts at GetXAPI, counted from its prices."""
 
     def __init__(self, dollars: float):
         self.dollars = dollars
-        self.left = int(dollars * 1e9)
+        self.used = 0  # nanodollars
 
     @property
     def spent(self) -> bool:
-        return self.left <= 0
+        return self.used >= int(self.dollars * 1e9)
 
-    def charge(self, tweets: int) -> None:
-        self.left -= max(tweets, 1) * TWEET_NANODOLLARS
+    def charge(self, nanodollars: int) -> None:
+        self.used += nanodollars
 
 
-def _tweets(found) -> list[dict]:
-    return [t for t in found or [] if isinstance(t, dict) and str(t.get("id") or "").isdigit()]
+class Walk:
+    """What GetXAPI has given of one account in this run, for the log and for where to stop."""
+
+    def __init__(self, store: Store, saver: Saver, api: GetxApi, budget: Budget, handle: str):
+        self.store, self.saver, self.api, self.budget, self.handle = store, saver, api, budget, handle
+        self.read = self.saved = 0
+        self.said_at = time.monotonic()
+
+    def __str__(self) -> str:
+        return f"{self.saved:,} tweets saved from GetXAPI, of {self.read:,} it sent"
+
+    async def page(self, path: str, params: dict, price: int) -> tuple[list[dict], dict]:
+        """(the account's own tweets on a page, the answer they came in)."""
+        data = await self.api.get(path, params)
+        self.budget.charge(price)
+        tweets = [t for t in getx_tweets(data.get("tweets"))
+                  if str((t.get("author") or {}).get("userName") or "").lower() == self.handle.lower()]
+        self.read += len(tweets)
+        return tweets, data
+
+    def keep(self, tweets: list[dict], **state) -> None:
+        """Write a page, then where the walk is."""
+        self.saved += self.saver.save(tweets, "tweet:getxapi")
+        _remember(self.store, self.handle, **state)
+        self.store.commit()
+        if tweets and time.monotonic() - self.said_at >= PROGRESS_EVERY:
+            self.said_at = time.monotonic()
+            log.info("twitter: @%s: %s so far, back to %s", self.handle, self, _day(tweets[-1]))
+
+    def out_of_money(self) -> bool:
+        if self.budget.spent and self.read:
+            log.warning("twitter: @%s: reached the $%g limit for GetXAPI after %s; the next run carries on",
+                        self.handle, self.budget.dollars, self)
+        return self.budget.spent
 
 
 def _day(tweet: dict) -> str:
@@ -156,85 +197,94 @@ def _day(tweet: dict) -> str:
         return str(tweet.get("createdAt") or "an unknown date")
 
 
-async def _timeline(store: Store, saver: Saver, session: aiohttp.ClientSession, budget: Budget, handle: str) -> bool:
-    """Save the account's tweets from twitterapi.io. False if it had to stop before the end."""
-    done, from_top = await _walk(store, saver, session, budget, handle)
-    if done and not from_top:  # that finished a walk an earlier run began: now what has been posted since it began
-        done, _ = await _walk(store, saver, session, budget, handle)
+async def _timeline(walk: Walk) -> bool:
+    """Save what's new on the account's timeline. False if it had to stop before the end."""
+    resumed = bool(_state(walk.store, walk.handle)["api_cursor"])
+    done = await _down_the_timeline(walk)
+    if done and resumed:  # that finished a walk an earlier run began: now what has been posted since it began
+        done = await _down_the_timeline(walk)
     return done
 
 
-async def _walk(store: Store, saver: Saver, session: aiohttp.ClientSession, budget: Budget, handle: str) -> tuple[bool, bool]:
-    """One walk down the timeline, newest first: from the top, or from where a walk that was cut short
-    stopped, down to where the last finished walk began. Each page is saved before the next is asked
-    for. Returns (whether it got that far, whether it set out from the top)."""
-    state = _state(store, handle)
-    newest, top, cursor = state["api_newest"] or 0, state["api_top"] or 0, state["api_cursor"] or ""
-    cursors, sent, pinned = {cursor}, set(), set()  # sent: the tweets this walk has been sent
-    read = saved = 0
-    restarted, from_top = False, not cursor
-    said_at = time.monotonic()
-
-    def keep(page: list[dict], done: bool = False) -> None:
-        """Write a page, then where the walk is."""
-        nonlocal saved
-        saved += saver.save(page, "tweet:twitterapi")
-        if done:
-            _remember(store, handle, api_newest=max(newest, top) or None, api_cursor=None, api_top=None)
-        else:
-            _remember(store, handle, api_cursor=cursor or None, api_top=top or None)
-        store.commit()
-
-    def said() -> str:
-        return f"{saved:,} tweets saved from twitterapi.io, of {read:,} it sent"
-
-    while True:
-        if budget.spent:
-            log.warning("twitter: @%s: reached the $%g limit for twitterapi.io after %s; the next run carries on",
-                        handle, budget.dollars, said())
-            return False, from_top
+async def _down_the_timeline(walk: Walk) -> bool:
+    """One walk down the timeline: from the top, or from where a walk that was cut short stopped, to
+    where the last finished walk began. If X stops showing it before that, what's below is left to
+    _older. A page isn't in order, as a reply brings the tweets before it in its conversation, so what's
+    certain after a page is only that everything above its newest tweet has been taken."""
+    state = _state(walk.store, walk.handle)
+    newest, top, low, cursor = state["api_newest"] or 0, state["api_top"] or 0, state["api_low"] or 0, state["api_cursor"] or ""
+    cursors, sent = {cursor}, set()
+    while not walk.out_of_money():
         try:
-            data = await _api_get(session, "/twitter/user/last_tweets",
-                                  {"userName": handle, "includeReplies": "true", **({"cursor": cursor} if cursor else {})})
-        except aiohttp.ClientResponseError as e:
-            if not cursor or restarted or e.status not in (400, 404):
+            tweets, data = await walk.page(TIMELINE, {"userName": walk.handle, **({"cursor": cursor} if cursor else {})},
+                                           TIMELINE_NANODOLLARS)
+        except GetxError as e:
+            if not low or not cursor or e.status not in (400, 404):
                 raise
-            log.warning("twitter: @%s: twitterapi.io no longer takes the place the last run stopped at, so the walk starts "
-                        "again from the newest tweet, and pages it had read are paid for again", handle)
-            cursor, restarted, from_top = "", True, True
-            continue
-        if not isinstance(data, dict):
-            raise ValueError("twitterapi.io sent something that isn't a page of tweets")
-        if data.get("status") == "error":  # no such account, or one twitterapi.io can't read
-            budget.charge(0)
-            log.warning("twitter: @%s: twitterapi.io says: %s", handle, data.get("msg") or data.get("message") or "error")
-            return True, True
-        body = data.get("data") if isinstance(data.get("data"), dict) else data
-        tweets = _tweets(body.get("tweets"))
-        # the pinned tweet comes with every page: it's kept once, in case the walk never gets down to it
-        pin = [t for t in _tweets([body.get("pin_tweet")]) if t["id"] not in pinned and not saver.has(t["id"])]
-        pinned.update(t["id"] for t in pin)
+            log.warning("twitter: @%s: GetXAPI no longer takes the place this walk had got to, so the rest comes from its "
+                        "search, which has no old retweets", walk.handle)
+            tweets, data = [], {}
         ids = {int(t["id"]) for t in tweets}
         fresh = ids - sent
         sent |= ids
-        budget.charge(len(tweets) + len(pin))
-        read += len(tweets)
-        top = max([top, *ids])
-        following = data.get("next_cursor") or ""
-        if tweets and not fresh:  # as fetch_tweets.py found: at the end, the same page can come back under a new cursor
-            log.info("twitter: @%s: twitterapi.io sent the same tweets again, so that's the end of the timeline", handle)
-        if (not fresh or not data.get("has_next_page") or not following or following in cursors
-                or (newest and max(ids) <= newest)):  # the last finished walk has the rest
-            keep([*tweets, *pin], done=True)
-            log.info("twitter: @%s: %s", handle, said())
-            return True, from_top
-        cursors.add(following)
-        cursor = following
-        keep([*tweets, *pin])
-        if time.monotonic() - said_at >= PROGRESS_EVERY:
-            said_at = time.monotonic()
-            log.info("twitter: @%s: %s so far, back to %s", handle, said(), _day(tweets[-1]))
-        await asyncio.sleep(PAGE_DELAY)
+        top, low = max([top, *ids]), max(ids, default=low)
+        cursor = data.get("next_cursor") or ""
+        if not low:  # nothing at all: an account that hasn't posted, or an answer gone wrong
+            log.info("twitter: @%s: GetXAPI has no tweets of this account", walk.handle)
+            return True
+        finished = {"api_newest": max(newest, top), "api_cursor": None, "api_top": None, "api_low": None}
+        if newest and low <= newest:  # the last finished walk has the rest
+            walk.keep(tweets, **finished)
+            return True
+        if not fresh or not data.get("has_more") or not cursor or cursor in cursors:  # as far as X shows it
+            above = min(newest, state["old_above"] or 0) if state["old_below"] else newest  # with what an earlier walk left
+            walk.keep(tweets, **finished, old_below=low, old_above=above)
+            return True
+        cursors.add(cursor)
+        walk.keep(tweets, api_cursor=cursor, api_top=top, api_low=low)
+    return False
+
+
+async def _older(walk: Walk) -> bool:
+    """Search for the account's tweets that its timeline didn't reach, newest first, each page asked for
+    by the oldest id of the one before. False if it had to stop before the end."""
+    state = _state(walk.store, walk.handle)
+    below, above = state["old_below"] or 0, state["old_above"] or 0
+    empty = False
+    while below > above:
+        if walk.out_of_money():
+            return False
+        tweets, _ = await walk.page(SEARCH, {"q": f"from:{walk.handle} max_id:{below}" + (f" since_id:{above}" if above else ""),
+                                             "product": "Latest"}, SEARCH_NANODOLLARS)
+        ids = [i for t in tweets if (i := int(t["id"])) <= below]
+        if tweets and not ids:
+            raise ValueError("GetXAPI's search sent other tweets than it was asked for")
+        if not ids and empty:
+            break
+        empty = not ids  # nothing found is only believed the second time: the end can't be told from a search that failed
+        if ids:
+            below = min(ids) - 1
+            walk.keep(tweets, old_below=below)
+    walk.keep([], old_below=None, old_above=None)
+    return True
+
+
+async def _whole(api: GetxApi, budget: Budget, tweets: dict[str, dict]) -> dict[str, dict]:
+    """The tweets among these from Scry whose text was cut short, whole, as far as GetXAPI has them.
+    Scry has most retweets that way, and never the original."""
+    cut = [tid for tid, t in tweets.items() if CUT.search(t["text"])]
+    whole: dict[str, dict] = {}
+    for i in range(0, len(cut), BATCH):
+        if api.refused or budget.spent:
+            break
+        try:
+            found, _ = await api.lookup(cut[i : i + BATCH])
+        except GETX_ERRORS as e:
+            log.info("twitter: GetXAPI couldn't complete %d tweets that Scry has cut short: %s", len(cut) - i, e)
+            break
+        budget.charge(LOOKUP_NANODOLLARS)
+        whole.update(found)
+    return whole
 
 
 # -- Scry ----------------------------------------------------------------------------------------
@@ -281,7 +331,8 @@ async def _collect(scry: ScryTweets, handles: list[str]) -> dict[str, dict]:
     return standing
 
 
-async def _archive(store: Store, saver: Saver, scry: ScryTweets, handle: str, author: tuple[str, str, str | None]) -> bool:
+async def _archive(store: Store, saver: Saver, scry: ScryTweets, handle: str, author: tuple[str, str, str | None],
+                   api: GetxApi | None, budget: Budget) -> bool:
     """Save the tweets Scry's archive has for the account and that aren't saved yet, oldest first.
     False if the money for Scry or its daily limit on tweets ran out before the end."""
     aid = author[0]
@@ -303,7 +354,9 @@ async def _archive(store: Store, saver: Saver, scry: ScryTweets, handle: str, au
                 raise
             break
         tweets, left = await _from_scry(scry, [i for i in ids if not saver.has(i)], author)
-        saved += saver.save(tweets.values(), "tweet:scry")
+        if api:
+            saved += saver.save((await _whole(api, budget, tweets)).values(), "tweet:getxapi")
+        saved += saver.save(tweets.values(), "tweet:scry")  # leaves alone the ones just saved whole
         reached = min(map(int, left)) - 1 if left else int(ids[-1]) if ids else after
         count += sum(int(i) <= reached for i in ids)
         after = reached
@@ -324,13 +377,13 @@ def _accounts(n: int) -> str:
     return f"{n:,} account{'' if n == 1 else 's'}"
 
 
-async def run_accounts(store: Store, handles: list[str], scry: ScryTweets | None, api_key: str | None,
+async def run_accounts(store: Store, handles: list[str], scry: ScryTweets | None, api: GetxApi | None,
                        api_dollars: float = API_DOLLARS) -> None:
-    if not scry and not api_key:
+    if not scry and not api:
         log.warning("twitter: %s skipped: %s isn't set, and Scry has no key or is turned off", _accounts(len(handles)), KEY_ENV)
         return
     log.info("twitter: taking the tweets of %s from %s", _accounts(len(handles)),
-             " and ".join(name for name, on in (("twitterapi.io", api_key), ("Scry", scry)) if on))
+             " and then ".join(name for name, on in (("Scry", scry), ("GetXAPI", api)) if on))
     saver = Saver(store)
     authors: dict[str, tuple[str, str, str | None]] = {}
     if scry:
@@ -340,31 +393,43 @@ async def run_accounts(store: Store, handles: list[str], scry: ScryTweets | None
             log.error("twitter: Scry couldn't look the accounts up: %s", e)
             scry = None
     collecting: dict[str, dict] | None = None  # None: Scry wasn't asked to collect anything
-    if scry and not api_key:  # Scry is all there is: have it collect the accounts, not only hand over what it has
+    if scry and not api:  # Scry is all there is: have it collect the accounts, not only hand over what it has
         try:
             collecting = await _collect(scry, handles)
         except ScryError as e:
             log.info("twitter: Scry couldn't be asked to collect the accounts, so this run takes what it has: %s", e)
     budget = Budget(api_dollars)
-    session = aiohttp.ClientSession(headers={"X-API-Key": api_key}, timeout=aiohttp.ClientTimeout(total=60)) if api_key else None
+    left: list[tuple[Walk, bool]] = []  # accounts with older tweets still to be searched for, and whether the rest is done
+    unfinished = 0
+    down = False  # GetXAPI didn't answer at all
+
+    async def ask(step: Callable, walk: Walk) -> bool:
+        """One step of a walk. False if it has to be carried on in the next run."""
+        nonlocal down
+        try:
+            return await step(walk)
+        except GETX_ERRORS as e:
+            status = getattr(e, "status", None)
+            if status in (403, 404, 410):  # no such account, or a protected or suspended one
+                log.warning("twitter: @%s: GetXAPI says: %s", walk.handle, getattr(e, "message", e))
+                return True
+            down = isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError)) or status == 429 or (status or 0) >= 500
+            if not api.refused:
+                log.error("twitter: @%s: GetXAPI failed, so the next run tries again: %s", walk.handle, e)
+            return False
+
     try:
         for n, handle in enumerate(handles):
-            if (not session or budget.spent) and (not scry or scry.spent):
-                log.warning("twitter: %s left for the next run", _accounts(len(handles) - n))
+            if (not api or api.refused or budget.spent) and (not scry or scry.spent):
+                unfinished += len(handles) - n
                 break
             done = True
-            if session:
-                try:
-                    done = await _timeline(store, saver, session, budget, handle)
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as e:
-                    log.error("twitter: @%s: twitterapi.io failed, so the next run tries again: %s", handle, e)
-                    done = False
             if scry:
                 author = authors.get(handle.lower())
                 try:
                     if author:
-                        done = await _archive(store, saver, scry, handle, author) and done
-                    elif not session:
+                        done = await _archive(store, saver, scry, handle, author, api, budget)
+                    elif not api:
                         log.info("twitter: @%s: Scry has never seen this account, so it has nothing of it and can't collect it", handle)
                     standing = (collecting or {}).get(handle.lower()) or {}
                     if not author or collecting is None:
@@ -377,10 +442,33 @@ async def run_accounts(store: Store, handles: list[str], scry: ScryTweets | None
                 except ScryError as e:
                     log.error("twitter: Scry failed on @%s, so it's left alone for the rest of this run: %s", handle, e)
                     scry, done = None, False
+            if api:
+                walk = Walk(store, saver, api, budget, handle)
+                done = not api.refused and await ask(_timeline, walk) and done
+                if walk.read:
+                    log.info("twitter: @%s: %s", handle, walk)
+                if _state(store, handle)["old_below"]:
+                    left.append((walk, done))
+                    continue
             if done:
                 _remember(store, handle, checked_at=now_iso())
+            unfinished += not done
             store.commit()
+        # every account's newest tweets come before anyone's oldest, which can take a run's whole limit for one account
+        down = False
+        for n, (walk, done) in enumerate(left):
+            if api.refused or budget.spent or down:  # its search can be down for days while its timelines work
+                unfinished += len(left) - n
+                break
+            found = await ask(_older, walk)
+            log.info("twitter: @%s: %s, older ones included", walk.handle, walk)
+            if found and done:
+                _remember(store, walk.handle, checked_at=now_iso())
+            unfinished += not (found and done)
+            store.commit()
+        if budget.used:
+            log.info("twitter: the accounts cost about $%.4g at GetXAPI", budget.used / 1e9)
+        if unfinished:
+            log.warning("twitter: %s left for the next run", _accounts(unfinished))
     finally:
         store.commit()
-        if session:
-            await session.close()

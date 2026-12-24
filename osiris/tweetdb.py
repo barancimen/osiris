@@ -474,7 +474,7 @@ def count_tweets(path: Path) -> tuple[str, int] | None:
 
 
 def _tweet(row: dict) -> dict:
-    """A row in twitterapi.io's shape, as the twitter lane renders it."""
+    """A row in the shape the twitter lane renders, which is twitterapi.io's."""
     tweet = {
         "id": row["id"],
         "text": row["text"],

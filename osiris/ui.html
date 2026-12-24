@@ -348,9 +348,9 @@ const HELP = {
   ocr_dpi: "How sharply each page is rendered for OCR. 200 suits most books. 300 can help with small print, and is slower.",
   youtube_block_wait: "When YouTube blocks you, the lane stops for this long, and twice as long each time it happens again in a row. The pause survives a restart, and for a day after a block YouTube goes at half speed. Other sources carry on. Set it to 0 to skip a pause, for example after changing network.",
   youtube_block_limit: "After this many blocks in a row, YouTube stops until the next run.",
-  scry_twitter: "Look posts up in Scry's archive first, and take the posts it has of the accounts in your lists. While twitterapi.io isn't allowed, Scry is also asked to collect those accounts, so later runs find more of them. Turned off, posts only come from twitterapi.io if you've allowed it, and otherwise they wait.",
+  scry_twitter: "Look posts up in Scry's archive first, and take the posts it has of the accounts in your lists. While GetXAPI isn't allowed, Scry is also asked to collect those accounts, so later runs find more of them. Turned off, posts only come from GetXAPI if you've allowed it, and otherwise they wait.",
   scry_twitter_dollars: "Finding posts in Scry costs a few cents per thousand. Its allowance for the data it sends covers about 2,000 posts a day, and its price list charges for more than that. Once a run has spent this much on posts, the rest wait for the next run.",
-  twitterapi_dollars: "twitterapi.io charges about $0.15 for 1,000 posts. Once a run has spent about this much on the accounts in your lists, the rest wait, and the next run carries on where this one stopped.",
+  getxapi_dollars: "GetXAPI charges about $0.05 for 1,000 of an account's latest posts and about $0.08 for 1,000 older ones, whether or not they are saved already. Once a run has spent about this much on the accounts in your lists, the rest wait, and the next run carries on where this one stopped.",
   refetch_comments: "Fetch your saved Hacker News and LessWrong threads again, to pick up new comments. A document only changes if the new text is at least as long. Stays on until you untick it.",
   refetch_comments_days: "Skip threads fetched more recently than this, so ticking the box above doesn't redo them all every run. Pages saved before these sources existed are always updated. 0 updates every thread.",
   scry_arxiv: "For papers with only their summary so far, take the full text from Scry if it has it, and don't ask arXiv for those. Far faster, but Scry's copy drops formulas and is about a quarter shorter. Your paper IDs are sent to Scry. Papers Scry doesn't have still come from arXiv.",
@@ -373,7 +373,7 @@ const HELP = {
   scry_youtube: "Take a video's transcript from Scry when it has one, so that video never touches YouTube and can't get you blocked. Your video IDs are sent to Scry. Videos it doesn't have still come from YouTube.",
   scry_youtube_dollars: "Transcripts cost more than other data on Scry. The free allowance covers about 55 a day, $1 buys about 300, and $5 about 700, because the price rises as you take more. Once a run has spent this much, the rest come from YouTube.",
   youtube_delay: "How long to wait between videos, picked at random within this range so the requests don't look automated. Going faster makes it more likely YouTube blocks you for a while.",
-  billed_twitter: "Get posts Scry doesn't have from twitterapi.io, which charges for each post. With a list of accounts in your tweet folders, it also fetches every post of those accounts, up to the limit next to it.",
+  billed_twitter: "Get posts Scry doesn't have from GetXAPI, which charges $0.002 for each request of up to 100 posts. With a list of accounts in your tweet folders, it also fetches the posts of those accounts that Scry doesn't have, up to the limit next to it.",
   "retry-sites": "Sites whose failed links the next archive run will try again. Add one from a failed document on the Documents tab.",
   // numbers
   documents: "Pages and files saved as text so far.",
@@ -426,7 +426,7 @@ const HELP = {
   "method-doi": "Look the paper's DOI up and keep its title, authors and abstract.",
   "method-scry": "Take Scry's copy. It costs a little from your Scry wallet.",
   "method-html": "Get the full text from arXiv again, trying its web version before the PDF.",
-  "method-twitterapi": "Look the tweet up on twitterapi.io, which charges for every tweet.",
+  "method-getxapi": "Look the tweet up on GetXAPI, which charges for each request.",
   "decide-fine": "This one looks OK. It won't come up for review again unless its text changes.",
   "decide-bad": "This one is garbage. It's left out of exports.",
   "decide-ocr": "Read this PDF again from pictures of its pages, now, or as soon as the job running now is done. If the text comes back different, you choose which version to keep.",
@@ -518,7 +518,7 @@ const SOURCE_HOW = {
   import: "from a tweet file you imported", extension: "saved with the Claude Conversation Exporter extension",
   history: "with your prompts alone, as only its prompt history was imported",
 };
-const PROVIDER = {scry: "Scry's archive", arctic_shift: "Arctic Shift", openalex: "OpenAlex", twitterapi: "twitterapi.io",
+const PROVIDER = {scry: "Scry's archive", arctic_shift: "Arctic Shift", openalex: "OpenAlex", getxapi: "GetXAPI", twitterapi: "twitterapi.io",
                   claude: "Claude", chatgpt: "ChatGPT", deepseek: "DeepSeek", "claude-code": "Claude Code", omp: "omp", pi: "pi"};
 function sourceHelp(source) {
   if (!source) return "";
@@ -746,9 +746,9 @@ function renderOptions() {
         numbers(number("scry_youtube_dollars", "Spend at most this on Scry's transcripts, per run", "$"), row("Seconds between YouTube requests", help("youtube_delay"), "sec", delay("youtube_delay_min", "youtube_delay_max", "Shortest wait"), "to", delay("youtube_delay_max", "youtube_delay_min", "Longest wait")),
           number("youtube_block_wait", "Pause after a block, doubling each time", "min"), number("youtube_block_limit", "Stop after this many blocks in a row"))),
       group("Tweets",
-        ticks(check("scry_twitter", "Look up tweets in Scry"), check("billed_twitter", "Allow twitterapi.io")),
+        ticks(check("scry_twitter", "Look up tweets in Scry"), check("billed_twitter", "Allow GetXAPI")),
         numbers(number("scry_twitter_dollars", "Spend at most this on Scry's tweets, per run", "$"),
-          number("twitterapi_dollars", "Spend at most this on accounts' tweets from twitterapi.io, per run", "$"))),
+          number("getxapi_dollars", "Spend at most this on accounts' tweets from GetXAPI, per run", "$"))),
       group("Papers and forums",
         ticks(check("arxiv_fulltext", "Get the full text of arXiv papers"), check("keep_raw_pdfs", "Keep raw copies of PDFs"),
           check("refetch_comments", "Update Hacker News and LessWrong threads"), check("refetch_stackexchange", "Update Stack Exchange threads"), check("refetch_arxiv_pdfs", "Try arXiv's web version again for papers that used the PDF"), check("scry_arxiv", "Use Scry's copy of arXiv papers when it has one")),
@@ -1111,7 +1111,7 @@ const REASONS = [
   [/^redirects$/, "The page redirected too many times, often a login loop. Your browser's cookies may help."],
   [/^no_text$/, "The page loaded but had no readable text, usually because it's a JavaScript app. The headless browser can help."],
   [/^challenge$/, "A bot-challenge page didn't clear in the headless browser."],
-  [/^not_in_scry$/, "Scry's archive doesn't have this tweet, and twitterapi.io wasn't used for it."],
+  [/^not_in_scry$/, "Scry's archive doesn't have this tweet, and GetXAPI wasn't used for it."],
   [/^not_found$/, "The source says it doesn't exist, or it was deleted."],
   [/^too_large$/, "It was too big to read: either it didn't fit in memory, or an older version of osiris turned it down for its size. Trying again may work."],
   [/^non_text:/, "It isn't a page or a document but an image, video or other file, so it wasn't downloaded."],
@@ -1514,7 +1514,7 @@ const PastSearches = {
 // scans the text when you press Enter. Review puts whatever is listed in order of garbage score.
 const DECISION_FILTERS = [["", "Any decision"], ["none", "Not decided"], ["choose", "Choose version"], ["fixed", "Fixed"], ["bad", "Bad"], ["ocr", "OCR queued"], ["refetch", "Fetch queued"], ["fine", "Fine"], ["unfixable", "Can't fix"]];
 const DECISION_LABEL = {fine: "fine", bad: "bad", ocr: "queued for OCR", refetch: "queued to fetch again", unfixable: "can't fix", choose: "waiting for you to choose a version", fixed: "fixed, for you to check"};
-const METHOD_LABEL = {again: "The usual way", impersonate: "With a browser's fingerprint", render: "In the headless browser", wayback: "The Wayback Machine's copy", crawl: "Scry's copy of the page", doi: "Title and abstract by DOI", html: "arXiv's full text again, web version first", twitterapi: "From twitterapi.io (paid per tweet)"};
+const METHOD_LABEL = {again: "The usual way", impersonate: "With a browser's fingerprint", render: "In the headless browser", wayback: "The Wayback Machine's copy", crawl: "Scry's copy of the page", doi: "Title and abstract by DOI", html: "arXiv's full text again, web version first", getxapi: "From GetXAPI (paid)", twitterapi: "From twitterapi.io"};
 const SCRY_LABEL = {arxiv: "Full text from Scry", youtube: "Transcript from Scry", lesswrong: "Scry's copy of the post"};
 const methodLabel = (method, lane) => method === "scry" ? SCRY_LABEL[lane] || "Scry's copy" : METHOD_LABEL[method] || method;
 const FLAGGED_SCORE = 0.35;
@@ -1775,7 +1775,7 @@ const Docs = {
   },
   async decide(decision, method = null) {
     if (!this.doc) return;
-    if (decision === "refetch" && method === "twitterapi" && !confirm("twitterapi.io charges for every tweet it looks up. Queue this tweet for it?")) return;
+    if (decision === "refetch" && method === "getxapi" && !confirm("GetXAPI charges $0.002 for each request, which can look up as many as 100 tweets. Queue this tweet for it?")) return;
     const note = $("#doc-note")?.value || null;
     const fix = ["ocr", "refetch"].includes(decision);
     const r = await api("/api/decide", {ids: [this.doc.id], decision, note, method: fix ? method || null : null});

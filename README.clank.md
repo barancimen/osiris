@@ -56,7 +56,7 @@ ssh -N -L 8321:127.0.0.1:8321 <server>
 - **Access:** the page only answers on this machine and refuses requests from other websites. It has no password, so anything else running on this computer can use it, and it can read your files and start jobs. Originals are served only for files already in the manifest, and saved web pages open sandboxed so their scripts can't run.
 - **One job at a time:** don't run `osiris run` in a terminal while the page is running a job.
 - **YouTube:** the garbage check runs after the archive step, and YouTube can take days. To check sooner, press **Stop**, then **Check for garbage**, or turn YouTube off for that run.
-- **Tweets:** runs from the page ignore `TWITTERAPI_IO_KEY` unless you tick **Allow twitterapi.io** under Advanced, which is billed per tweet. With it ticked, the accounts in your lists also get all their tweets from it, up to the dollar limit next to it. **Look up tweets in Scry** turns Scry off or on for tweets, and it has a dollar limit too. With both off, tweets wait and listed accounts are skipped.
+- **Tweets:** runs from the page ignore `GETXAPI_KEY` unless you tick **Allow GetXAPI** under Advanced, which is billed per request. With it ticked, the accounts in your lists also get the tweets Scry doesn't have from it, up to the dollar limit next to it. **Look up tweets in Scry** turns Scry off or on for tweets, and it has a dollar limit too. With both off, tweets wait and listed accounts are skipped.
 - **Older imports:** pages imported before this version only recorded a file name, so they have no Original view.
 - **Quitting:** Ctrl-C in the terminal, or closing the terminal, stops the page and any running job, with progress saved.
 
@@ -93,7 +93,7 @@ Any document can be decided on, including ones the check hasn't scored yet and o
 | arXiv's full text again, web version first; full text from Scry | arXiv papers. Text from arXiv is kept by the same rules as in a run, while Scry's copy replaces the full text you have |
 | Transcript from Scry | YouTube videos, with a Scry key |
 | Scry's copy of the post | LessWrong posts, with a Scry key |
-| From twitterapi.io | Tweets. It's billed per tweet, so the page asks first, and only a run with such a fix queued gets the key |
+| From GetXAPI | Tweets. It's billed per request, so the page asks first, and only a run with such a fix queued gets the key |
 
 Fetching again the usual way picks up new comments on Hacker News, LessWrong and Stack Exchange threads.
 
@@ -233,8 +233,8 @@ Common `osiris run` options:
 | `--no-impersonate`, `--no-doi`, `--no-wayback` | Skip a fallback pass |
 | `--workers N`, `--worker-mem-mb N` | Extraction and OCR processes, and the memory cap for each |
 | `--scry-youtube`, `--scry-youtube-max-dollars N` | Take a video's transcript from Scry when it has one, so that video never touches YouTube. Sends your video IDs to Scry. A run stops taking them after spending N dollars (1), and the rest come from YouTube |
-| `--no-scry-tweets`, `--scry-tweets-max-dollars N` | Don't look tweets up in Scry, so that they come from twitterapi.io if keyed and otherwise stay pending. Or stop asking Scry for tweets once a run has spent N dollars on them (1), and leave the rest for the next run |
-| `--twitter-accounts PATH`, `--twitterapi-max-dollars N` | Also save every tweet of the accounts in a list, and stop taking them from twitterapi.io once a run has spent about N dollars (5). See [Every tweet of an account](#every-tweet-of-an-account). Repeatable |
+| `--no-scry-tweets`, `--scry-tweets-max-dollars N` | Don't look tweets up in Scry, so that they come from GetXAPI if keyed and otherwise stay pending. Or stop asking Scry for tweets once a run has spent N dollars on them (1), and leave the rest for the next run |
+| `--twitter-accounts PATH`, `--getxapi-max-dollars N` | Also save every tweet of the accounts in a list, and stop taking them from GetXAPI once a run has spent about N dollars (5). See [Every tweet of an account](#every-tweet-of-an-account). Repeatable |
 | `--substacks PATH` | Also fetch every post of the Substacks in a list. See [Every post of a Substack](#every-post-of-a-substack). Repeatable |
 | `--tries N`, `--max-retry-wait N`, `--site-down-after N`, `--site-refused-after N` | How hard to retry a web page, and when to give up on a site |
 | `--page-timeout N`, `--stall-timeout N`, `--read-timeout N`, `--book-timeout N`, `--ocr-page-timeout N`, `--ocr-document-timeout N` | Time limits in seconds. Raise `--page-timeout` (30) if large PDFs time out |
@@ -307,9 +307,9 @@ All keys go in one file, `.env` in the osiris folder. Copy `.env.example` to `.e
 
 | Variable | Used for | If unset |
 |---|---|---|
-| `SCRY_API_KEY` | Tweets, Reddit threads and DOI abstracts from [Scry](https://scry.io)'s archives, LessWrong posts no longer public, and the Scry options for arXiv, YouTube and web pages | Tweets wait unless twitterapi.io is used, Reddit and DOI lookups use only Arctic Shift and the OpenAlex API, and the Scry options do nothing |
+| `SCRY_API_KEY` | Tweets, Reddit threads and DOI abstracts from [Scry](https://scry.io)'s archives, LessWrong posts no longer public, and the Scry options for arXiv, YouTube and web pages | Tweets wait unless GetXAPI is used, Reddit and DOI lookups use only Arctic Shift and the OpenAlex API, and the Scry options do nothing |
 | `GITHUB_TOKEN` | GitHub lane, 5,000 API calls an hour instead of 60. A token with no scopes is enough for public repos | GitHub URLs stay pending |
-| `TWITTERAPI_IO_KEY` | Tweets Scry lacks, and every tweet of the accounts in your lists, from twitterapi.io, billed per tweet | Tweets Scry lacks are marked `not_in_scry`, and listed accounts come from Scry alone |
+| `GETXAPI_KEY` | Tweets Scry lacks, for saved links and for the accounts in your lists, from [GetXAPI](https://www.getxapi.com), billed per request | Tweets Scry lacks are marked `not_in_scry`, and listed accounts come from Scry alone |
 | `STACKEXCHANGE_KEY` | 10,000 Stack Exchange API calls a day instead of 300 | The lower quota applies |
 | `OPENALEX_API_KEY` | Your own OpenAlex budget | The shared per-IP budget applies |
 | `DEEPSEEK_API_KEY` | The page's LLM summary of current status and issues, written by DeepSeek's `deepseek-flash` | The summary says it needs the key |
@@ -320,7 +320,7 @@ Each URL goes to the cheapest source that actually returns its text.
 
 | Lane | URLs | How |
 |---|---|---|
-| `twitter` | `x.com/…/status/<id>` | Scry's archive, which also holds some deleted tweets, then twitterapi.io if keyed. A tweet is known by its ID alone, so a link to a saved tweet under a different username isn't fetched again. Scry is asked for 80 tweets at a time, the most it sends in one answer. A run stops asking once it has spent `--scry-tweets-max-dollars` (1) on tweets, or once it reaches Scry's daily limit of about 2,000 tweets for your Scry account. Tweets already received are saved, and the rest wait for the next run |
+| `twitter` | `x.com/…/status/<id>` | Scry's archive, which also holds some deleted tweets, then GetXAPI if keyed, which looks up 100 tweets per request for $0.002. A tweet that GetXAPI doesn't answer for waits for the next run. A tweet is known by its ID alone, so a link to a saved tweet under a different username isn't fetched again. Scry is asked for 80 tweets at a time, the most it sends in one answer. A run stops asking once it has spent `--scry-tweets-max-dollars` (1) on tweets, or once it reaches Scry's daily limit of about 2,000 tweets for your Scry account. Tweets already received are saved, and the rest wait for the next run |
 | `arxiv` | `arxiv.org/{abs,pdf,html}/<id>` | Export API, 100 IDs per call, for title, authors and abstract. Once every abstract is in (if any couldn't be fetched, full text waits for the next run), the full text, whichever form of link you saved: arXiv's HTML, or the PDF if there is none. One request every 15 seconds, as arXiv's robots.txt asks, with papers read in the background so a slow one doesn't hold up the next. A large first run takes hours; it's safe to stop and resumes. If this machine is too busy to read a paper's HTML, the next run tries it again before settling for the PDF |
 | `stackexchange` | `*/questions/<id>` on SE sites | API, 100 IDs per call. Question, all answers and comments as markdown |
 | `reddit` | `reddit.com/…/comments/<id>`, `redd.it/<id>` | Post and comment tree from Scry, then Arctic Shift for what Scry lacks |
@@ -475,7 +475,7 @@ A waiting document hasn't been fetched or read yet. These are the usual causes.
 - The run hasn't reached it yet, or was stopped. Starting again carries on.
 - Its source isn't ticked under **Sources**, or isn't in `--only`. Local files, saved pages, tweet files and AI chats are only read while **Local files** is ticked.
 - GitHub links wait while there's no `GITHUB_TOKEN`, or the token is refused.
-- Tweets wait while **Look up tweets in Scry** and **Allow twitterapi.io** are both off, or neither key is set, and once a run has spent the dollar limit next to **Look up tweets in Scry** or reached Scry's daily limit of about 2,000 tweets.
+- Tweets wait while **Look up tweets in Scry** and **Allow GetXAPI** are both off, or neither key is set, and once a run has spent the dollar limit next to **Look up tweets in Scry** or reached Scry's daily limit of about 2,000 tweets.
 - YouTube videos wait after a block, through pauses of 30 to 240 minutes, and the lane stops for the run after 5 blocks in a row. At about 240 videos an hour, a long list takes days. See [YouTube](#youtube).
 - Google Scholar links wait after a block page, until the next run. See [Google Scholar](#google-scholar).
 - arXiv full text waits until every abstract is in, comes one paper every 15 seconds, and stops for the run if arXiv can't be reached for 5 papers in a row or the Scry dollar limit is reached. The page's **arXiv full text** row counts papers as waiting until their full text has been looked for, though they're saved with their abstract.
@@ -525,8 +525,8 @@ A document the DOI pass saved is `ok` but holds only the abstract, not the paper
 | `extract_crashed`, `extract_timeout` | Reading it crashed or ran past **Getting the text out of a page or PDF**, usually a huge or broken file | `doi`, `wayback`, `crawl` | A longer time limit, or more worker memory |
 | `bad_url` | The address isn't valid | None | Nothing |
 | `bug:<error>`, `error:<error>` | Something went wrong in osiris itself. The log has the details | `doi`, and `wayback` and `crawl` for `error:` | Trying again after an update |
-| `not_in_scry` | Scry doesn't have the tweet, and twitterapi.io wasn't used | None | **Allow twitterapi.io** with `TWITTERAPI_IO_KEY`, billed per tweet, then **Try failed URLs again** or **Fetch again** from twitterapi.io. Or import your own tweet files |
-| `not_found` | The source says it doesn't exist: an unknown arXiv ID, a deleted or private GitHub repo, a deleted Hacker News item, LessWrong post or Stack Exchange question, a Reddit post neither archive has, or a tweet twitterapi.io doesn't have because it was deleted or is protected | None | Nothing |
+| `not_in_scry` | Scry doesn't have the tweet, and GetXAPI wasn't used | None | **Allow GetXAPI** with `GETXAPI_KEY`, billed per request, then **Try failed URLs again** or **Fetch again** from GetXAPI. Or import your own tweet files |
+| `not_found` | The source says it doesn't exist: an unknown arXiv ID, a deleted or private GitHub repo, a deleted Hacker News item, LessWrong post or Stack Exchange question, a Reddit post neither archive has, or a tweet GetXAPI can't return because it was deleted or its account is protected or suspended | None | Nothing |
 | `api_error`, `bad_response:<error>`, `network` | Stack Exchange's, Hacker News', LessWrong's or GitHub's API failed or couldn't be reached | None | Trying later |
 | `bot_check` | YouTube refused this video while others went through | None | Trying later |
 | `unavailable` | The YouTube video or list is private, removed or otherwise unavailable | None | Nothing |
@@ -636,11 +636,11 @@ The `.html` and `.htm` files in the web page's local folders are stored as saved
 | Twitter's own export, as the `.zip` it arrives in | The account's tweets, replies and retweets, with long tweets in full. The zip is read where it is and never unpacked, and an export you unpacked yourself isn't read. Likes, messages and deleted tweets are left out, and the export holds no bookmarks |
 | Bookmarks saved with the [twitter-web-exporter](https://github.com/prinsss/twitter-web-exporter) browser extension, as `.json` or `.html` | Each bookmarked tweet with its author, its whole text and the tweet it quotes. Both formats give the same documents, so having both does no harm |
 | [Community Archive](https://www.community-archive.org) uploads, one `.json` file per account | The same as the export, which holds the same data. Tweets posted in Communities are included |
-| SQLite databases written by `fetch_tweets.py`, with a `tweets` table | Every tweet. A retweet keeps the original tweet's full text, as twitterapi.io's do |
+| SQLite databases written by `fetch_tweets.py`, with a `tweets` table | Every tweet. A retweet keeps the original tweet's full text, as GetXAPI's do |
 
-`fetch_tweets.py` is deprecated and has moved to `osiris/deprecated/`. It is a separate script that saves one account's tweets from twitterapi.io to a SQLite database, which a list of usernames now does inside osiris. It reads `TWITTERAPI_IO_KEY` from the environment or from `.env`.
+`fetch_tweets.py` is deprecated and has moved to `osiris/deprecated/`. It is a separate script that saves one account's tweets from twitterapi.io to a SQLite database, which shut down on 19 December 2026, so the script can no longer fetch anything. Databases it wrote can still be imported, and a list of usernames now does its work inside osiris.
 
-Folders are searched, subfolders included, for `.zip`, `.json`, `.html`, `.htm`, `.db`, `.sqlite` and `.sqlite3` files, and a file that is none of these kinds is skipped. Files are read a tweet at a time, so their size doesn't matter. On the page, add the folders under **Tweets**. Each run with **Local files** ticked imports them before archiving, so the tweets they hold aren't looked up in Scry or twitterapi.io.
+Folders are searched, subfolders included, for `.zip`, `.json`, `.html`, `.htm`, `.db`, `.sqlite` and `.sqlite3` files, and a file that is none of these kinds is skipped. Files are read a tweet at a time, so their size doesn't matter. On the page, add the folders under **Tweets**. Each run with **Local files** ticked imports them before archiving, so the tweets they hold aren't looked up in Scry or GetXAPI.
 
 Tweets are matched by ID, so a username that changed doesn't matter. A tweet that's already saved, or that you deleted, is left alone. One that's waiting or failed, such as `not_in_scry`, gets the file's text. New tweets join the `twitter` lane, so **Fetch again** works on them. The export and the Community Archive hold only a retweet's `RT @user: …` text, often cut short, so that's what is kept, and they hold no quoted tweets. Text is kept as the file has it, `t.co` links included. Dates are written in UTC as `2026-09-16 22:18:18`, like Scry's. Running the import again only adds tweets that are new.
 
@@ -652,13 +652,17 @@ An `accounts.txt` with a line that isn't a username is left alone as a whole, an
 
 Where the tweets come from depends on what's turned on.
 
-- twitterapi.io is used when `TWITTERAPI_IO_KEY` is set and, on the page, **Allow twitterapi.io** is ticked. It gives the account's timeline with replies, newest first, for about $0.15 per 1,000 tweets. Each page of 20 is saved as it arrives, so stopping a run loses nothing that was paid for. A run stops once it has spent about `--twitterapi-max-dollars` (5). The next run carries on from the same place, and then takes what the account has posted since.
 - Scry is used when it has a key and isn't turned off. It gives what its archive holds for the account, which includes tweets deleted since and is rarely all of them. Finding them cost about $0.03 per 1,000 tweets in a test. Scry also limits the tweets it sends to about 2,000 a day for your Scry account, and the allowance refills gradually through the day. A run stops asking Scry once it reaches that limit or has spent `--scry-tweets-max-dollars` (1) on tweets, and the next run carries on.
-- With both on, twitterapi.io goes first and Scry adds what it has beyond that.
+- GetXAPI is used when `GETXAPI_KEY` is set and, on the page, **Allow GetXAPI** is ticked. It first reads each account's timeline, with replies and retweets, which goes back about 3,200 tweets and costs about $0.05 per 1,000. Then it searches for everything older, for about $0.08 per 1,000. An account with 100,000 tweets costs about $7.50 the first time. A run stops once it has spent about `--getxapi-max-dollars` (5) on accounts, and the next run carries on from the same place.
+- With both on, Scry goes first and GetXAPI adds the tweets Scry doesn't have. GetXAPI charges for each page of about 20 tweets whether or not they're saved already, so Scry's tweets don't make it cheaper. Scry often has a retweet cut short, so osiris looks those up on GetXAPI to get the whole text, for $0.002 per 100.
 - With Scry alone, what it holds of an account is only what it happened to see. So osiris also asks Scry to collect each listed account, which costs nothing. Scry then walks back through the account's latest 3,200 or so tweets in its own time and looks again once a day, and later runs take what that adds. Scry only takes accounts it has seen at least one tweet of, and the log names any it couldn't take. osiris never ends the collecting. Scry's `twitter_watch` tool does that.
 - With neither, the accounts are skipped with a warning.
 
-Each run takes only what's new. twitterapi.io is read down to the newest tweet of the last finished walk, which costs one page per account when nothing is new, and Scry is asked only for tweets that aren't saved yet. How far each account has got is kept in the manifest, so a run that was stopped carries on without paying for the same pages again. These documents have `source: tweet:twitterapi` or `tweet:scry`.
+X's search leaves out retweets older than a week or so. Retweets older than the timeline goes back are therefore only saved if Scry has them.
+
+Every account's timeline is read before any account's older tweets are searched for. If GetXAPI's search isn't answering, the older tweets wait for the next run.
+
+Each run takes only what's new. GetXAPI's timeline is read down to the newest tweet of the last finished run, which costs $0.001 per account when nothing is new, and Scry is asked only for tweets that aren't saved yet. How far each account has got is kept in the manifest, so a run that was stopped carries on without paying for the same pages again. Accounts that were saved to the end with twitterapi.io count as finished, so only their newer tweets are read. These documents have `source: tweet:scry` or `tweet:getxapi`, and older ones can have `tweet:twitterapi`.
 
 ## AI chats
 
@@ -736,7 +740,7 @@ Everything goes in `data/`.
 
 [Why documents are waiting, failed or thin](#why-documents-are-waiting-failed-or-thin) explains each reason and what can still be done.
 
-`source` records where the text came from, for example `html`, `singlefile`, `pdf:wayback`, `html:render`, `doi:scry`, `reddit:scry+arctic_shift`, `tweet:twitterapi`, `tweet:import`, `chat:claude`, `github:api`, `youtube:transcript:auto` or `file:pdf`.
+`source` records where the text came from, for example `html`, `singlefile`, `pdf:wayback`, `html:render`, `doi:scry`, `reddit:scry+arctic_shift`, `tweet:getxapi`, `tweet:import`, `chat:claude`, `github:api`, `youtube:transcript:auto` or `file:pdf`.
 
 Extraction runs in memory-capped worker processes (`--worker-mem-mb`, default 1536), which are replaced after 500 documents each and rebuilt after a crash. Only the document that crashed a worker is lost.
 

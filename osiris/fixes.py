@@ -15,8 +15,8 @@ from .store import Store
 
 log = logging.getLogger(__name__)
 
-METHODS = ("again", "impersonate", "render", "wayback", "crawl", "doi", "scry", "html", "twitterapi")
-FETCHED_LIKE_NEW = {"again", "impersonate", "render", "wayback", "twitterapi"}  # back to waiting first
+METHODS = ("again", "impersonate", "render", "wayback", "crawl", "doi", "scry", "html", "getxapi")
+FETCHED_LIKE_NEW = {"again", "impersonate", "render", "wayback", "getxapi"}  # back to waiting first
 CRAWL_SOURCE = "scry:crawl"
 
 
@@ -38,7 +38,7 @@ def methods_for(doc_key: str, lane: str, scry: bool, browser: bool) -> list[str]
     elif lane == "lesswrong" and scry:
         found.append("scry")
     elif lane == "twitter":
-        found.append("twitterapi")
+        found.append("getxapi")
     return found
 
 

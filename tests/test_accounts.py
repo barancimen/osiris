@@ -1,16 +1,17 @@
-"""Every tweet of the accounts in a list, from twitterapi.io and from Scry, each paid for once."""
+"""Every tweet of the accounts in a list, from Scry and from GetXAPI, each paid for once."""
 
 import asyncio
 import json
 import logging
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from osiris import accounts, scry as scry_api, twitter, ui
+from osiris import accounts, review, scry as scry_api, twitter, ui
 from osiris.route import doc_id, route
 from osiris.scry import ScryClient, ScryError
 from osiris.store import Store
@@ -30,8 +31,7 @@ def no_real_services(monkeypatch):
     for key in ("SCRY_API_KEY", twitter.KEY_ENV):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(ScryClient, "spent_nanodollars", 0)
-    monkeypatch.setattr(accounts, "PAGE_DELAY", 0)
-    monkeypatch.setattr(twitter, "PAGE_DELAY", 0)
+    monkeypatch.setattr(twitter, "RETRY_BACKOFF", 0)
     for service in ("BASE_URL", "API_URL", "TOOL_URL"):  # nothing listens there
         monkeypatch.setattr(twitter if service == "BASE_URL" else scry_api, service, "http://127.0.0.1:9")
 
@@ -72,55 +72,92 @@ def test_only_accounts_txt_at_the_top_of_a_folder_is_read(tmp_path: Path, caplog
     assert "accounts.txt" in said["WARNING"] and "line 2" in said["WARNING"]
 
 
-# -- twitterapi.io, stood in for by a local server -------------------------------------------------
+# -- GetXAPI, stood in for by a local server -------------------------------------------------------
 
 def api_tweet(tid: int, user: str = "ada", text: str | None = None, **more) -> dict:
     return {"type": "tweet", "id": str(tid), "url": f"https://x.com/{user}/status/{tid}", "text": text or f"tweet {tid}",
-            "createdAt": "Tue Dec 10 07:00:30 +0000 2024", "author": {"userName": user, "name": user.title()}, **more}
+            "createdAt": "Tue Dec 10 07:00:30 +0000 2024", "author": {"userName": user, "name": user.title()},
+            "quoted_tweet": None, "retweeted_tweet": None, **more}
 
 
-class Twitterapi:
-    """twitterapi.io's user timeline: pages of `size` tweets, newest first, with the cursor at the top level.
-    A cursor is the last tweet of the page before, as a real one marks a place in the timeline."""
+def tweets_of(user: str, newest: int, oldest: int) -> list[dict]:
+    return [api_tweet(tid, user) for tid in range(newest, oldest - 1, -1)]
 
-    def __init__(self, timelines: dict[str, list[dict]], size: int = 3, pins: dict[str, dict] | None = None,
-                 repeats_at_the_end: bool = False):
-        self.timelines, self.size, self.pins = timelines, size, pins or {}
+
+class Getxapi:
+    """GetXAPI's timeline, search and lookup, `size` tweets a page. A timeline comes in the order its list is
+    in and shows only the first `shown` tweets, and its cursor is the last tweet of the page before."""
+
+    def __init__(self, timelines: dict[str, list[dict]], size: int = 3, shown: int = 10**6, repeats_at_the_end: bool = False):
+        self.timelines, self.size, self.shown = timelines, size, shown
         self.repeats_at_the_end = repeats_at_the_end  # the last page comes back for ever, each time under a new cursor
-        self.refused: set[tuple[str, str]] = set()
-        self.asked: list[tuple[str, str]] = []
+        self.others: dict[str, dict] = {}  # tweets that only a lookup finds
+        self.fails: dict[tuple, tuple[int, int]] = {}  # what is asked: (HTTP status, how many more times it fails)
+        self.empty: list[str] = []  # searches that find nothing the next time they're made, whatever there is
+        self.silent: set[str] = set()  # ids a lookup leaves out without saying it can't return them
+        self.asked: list[tuple] = []
 
-    async def last_tweets(self, request: web.Request) -> web.Response:
-        assert request.headers["X-API-Key"] == "paid" and request.query["includeReplies"] == "true"
+    def _failed(self, *asked) -> web.Response | None:
+        self.asked.append(asked)
+        for what in (asked, asked[:1]):
+            status, times = self.fails.get(what, (0, 0))
+            if times:
+                self.fails[what] = (status, times - 1)
+                return web.json_response({"error": "no", "retry_after": None}, status=status)
+        return None
+
+    async def timeline(self, request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == "Bearer paid"
         assert request.query.get("cursor", "x")  # a first page is asked for without a cursor, not with an empty one
         handle, cursor = request.query["userName"].lower(), request.query.get("cursor", "")
-        self.asked.append((handle, cursor))
-        if (handle, cursor) in self.refused:
-            return web.json_response({"error": 403, "message": "no"}, status=403)
+        if failed := self._failed("timeline", handle, cursor):
+            return failed
         if handle not in self.timelines:
-            return web.json_response({"status": "error", "msg": "user not found", "data": None})
+            return web.json_response({"error": "User not found"}, status=404)
+        timeline = self.timelines[handle][: self.shown]
         place, _, again = cursor.partition("r")
-        if cursor and not place.isdigit():
-            return web.json_response({"error": 400, "message": "bad cursor"}, status=400)
-        timeline = sorted(self.timelines[handle], key=lambda tweet: -int(tweet["id"]))
-        below = [tweet for tweet in timeline if not place or int(tweet["id"]) < int(place)]
-        tweets, more, following = below[: self.size], len(below) > self.size, ""
-        if more:
-            following = tweets[-1]["id"]
-        elif self.repeats_at_the_end:
-            tweets = timeline[-self.size:] if again or not tweets else tweets
-            more, following = True, f"{timeline[-1]['id']}r{int(again or 0) + 1}"
-        return web.json_response({"status": "success", "code": 0, "msg": "success",
-                                  "data": {"pin_tweet": self.pins.get(handle), "tweets": tweets},
-                                  "has_next_page": more, "next_cursor": following})
+        start = next(n for n, t in enumerate(timeline, 1) if t["id"] == place) if place else 0
+        tweets = timeline[start : start + self.size]
+        more = len(timeline) > start + self.size
+        following = tweets[-1]["id"] if tweets else ""
+        if not more and self.repeats_at_the_end:
+            tweets, more, following = timeline[-self.size:], True, f"{timeline[-1]['id']}r{int(again or 0) + 1}"
+        return web.json_response({"userName": handle, "userId": "1", "tweet_count": len(tweets), "has_more": more,
+                                  "next_cursor": following, "tweets": tweets})
+
+    async def search(self, request: web.Request) -> web.Response:
+        assert request.query["product"] == "Latest" and "cursor" not in request.query
+        q = request.query["q"]
+        if failed := self._failed("search", q):
+            return failed
+        m = re.fullmatch(r"from:(\w+) max_id:(\d+)(?: since_id:(\d+))?", q)
+        found = sorted((t for t in self.timelines.get(m.group(1).lower(), ())
+                        if int(m.group(3) or 0) < int(t["id"]) <= int(m.group(2)) and not t["retweeted_tweet"]), key=lambda t: -int(t["id"]))
+        if q in self.empty:
+            self.empty.remove(q)
+            found = []
+        return web.json_response({"query": q, "tweet_count": len(found[: self.size]), "has_more": bool(found), "next_cursor": "x",
+                                  "tweets": found[: self.size]})
+
+    async def lookup(self, request: web.Request) -> web.Response:
+        ids = request.query["tweet_ids"].split(",")
+        if failed := self._failed("lookup", tuple(ids)):
+            return failed
+        if len(ids) > 100 or any(int(tid) >= 2**63 for tid in ids):
+            return web.json_response({"error": "Invalid id(s) in tweet_ids: 1 (numeric ids only)"}, status=400)
+        has = {t["id"]: t for timeline in self.timelines.values() for t in timeline} | self.others
+        return web.json_response({"status": "success", "msg": "success", "data": {
+            "tweets": [has[tid] for tid in ids if tid in has and tid not in self.silent],
+            "not_found": [tid for tid in ids if tid not in has and tid not in self.silent]}})
 
 
-def run(store: Store, handles: list[str], api: Twitterapi | None = None, monkeypatch=None, **options) -> None:
+def run(store: Store, handles: list[str], api: Getxapi | None = None, monkeypatch=None, **options) -> None:
     async def main():
         server = None
         if api:
             app = web.Application()
-            app.add_routes([web.get("/twitter/user/last_tweets", api.last_tweets)])
+            app.add_routes([web.get(accounts.TIMELINE, api.timeline), web.get(accounts.SEARCH, api.search),
+                            web.get(twitter.LOOKUP, api.lookup)])
             server = TestServer(app)
             await server.start_server()
             monkeypatch.setattr(twitter, "BASE_URL", str(server.make_url("")).rstrip("/"))
@@ -133,83 +170,155 @@ def run(store: Store, handles: list[str], api: Twitterapi | None = None, monkeyp
     asyncio.run(main())
 
 
-ONE_PAGE = 3 * accounts.TWEET_NANODOLLARS / 1e9  # what a page of the stand-in's costs, in dollars
+PAGE, SEARCH = accounts.TIMELINE_NANODOLLARS / 1e9, accounts.SEARCH_NANODOLLARS / 1e9  # what each costs, in dollars
 
 
-def test_twitterapi_walks_a_timeline_once_and_then_only_takes_what_is_new(store: Store, monkeypatch):
-    timeline = [api_tweet(tid) for tid in range(10007, 10000, -1)]
-    timeline[2] = api_tweet(10005, text="@bob a reply", isReply=True)
-    timeline[4] = api_tweet(10003, text="RT @bob: cut sh…", retweeted_tweet=api_tweet(777, "bob", "all of what bob said"))
-    api = Twitterapi({"ada": timeline}, pins={"ada": api_tweet(10001)})
+def test_getxapi_takes_the_timeline_then_everything_older_and_later_only_what_is_new(store: Store, monkeypatch):
+    timeline = tweets_of("ada", 10012, 10001)
+    timeline[4] = api_tweet(10008, text="RT @bob: cut sh…", retweeted_tweet=api_tweet(777, "bob", "all of what bob said, 1 &lt; 2 &amp;&amp; so on"))
+    timeline[9] = api_tweet(10003, text="a &gt; b", quoted_tweet=api_tweet(778, "bob", "AT&amp;T"))
+    api = Getxapi({"ada": timeline}, shown=6)
     run(store, ["Ada"], api, monkeypatch)
-    assert saved(store) == set(range(10001, 10008)) and api.asked == [("ada", ""), ("ada", "10005"), ("ada", "10002")]
-    meta, body = doc(store, 10003)
-    assert meta["source"] == "tweet:twitterapi" and body.endswith("Retweeted @bob:\n\n> all of what bob said")
-    assert state(store, "ada")["api_newest"] == 10007 and state(store, "ada")["checked_at"] and not state(store, "ada")["api_cursor"]
+    assert api.asked == [("timeline", "ada", ""), ("timeline", "ada", "10010"), ("search", "from:Ada max_id:10009"),
+                         ("search", "from:Ada max_id:10005"), ("search", "from:Ada max_id:10002"),  # each from below the one before
+                         ("search", "from:Ada max_id:10000"), ("search", "from:Ada max_id:10000")]  # and nothing is believed twice
+    assert saved(store) == set(range(10001, 10013))
+    meta, body = doc(store, 10008)
+    assert meta["source"] == "tweet:getxapi" and body.endswith("RT @bob: cut sh…\n\nRetweeted @bob:\n\n> all of what bob said, 1 < 2 && so on")
+    assert doc(store, 10003)[1].endswith("a > b\n\nQuoting @bob:\n\n> AT&T")
+    now = state(store, "ada")
+    assert now["api_newest"] == 10012 and now["checked_at"] and not now["api_cursor"] and now["old_below"] is None
 
-    api.timelines["ada"] = [api_tweet(10009), api_tweet(10008), *timeline]
+    api.timelines["ada"] = [*tweets_of("ada", 10014, 10013), *timeline]
     api.asked.clear()
     run(store, ["Ada"], api, monkeypatch)
-    assert saved(store) == set(range(10001, 10010))
-    assert api.asked == [("ada", ""), ("ada", "10007")]  # it stops at a page it has all of, not at the account's first tweet
-    assert state(store, "ada")["api_newest"] == 10009
+    assert saved(store) == set(range(10001, 10015)) and state(store, "ada")["api_newest"] == 10014
+    assert api.asked == [("timeline", "ada", ""), ("timeline", "ada", "10012")]  # it stops at a page it has all of, and searches for nothing
 
 
-def test_twitterapi_stops_at_its_limit_and_the_next_run_carries_on_from_there(store: Store, monkeypatch, caplog):
-    api = Twitterapi({"ada": [api_tweet(tid) for tid in range(10010, 10000, -1)], "bob": [api_tweet(20001, "bob")]},
-                     pins={"ada": api_tweet(10001)})
+def test_an_old_tweet_a_reply_brings_onto_a_page_does_not_hide_what_is_between(store: Store, monkeypatch):
+    timeline = [api_tweet(t) for t in (10012, 10011, 10010, 10009, 10002, 10008)]  # 10009 answers the account's own 10002
+    rest = [api_tweet(t) for t in (10007, 10006, 10005, 10004, 10003, 10001)]
+    run(store, ["ada"], Getxapi({"ada": [*timeline, *rest]}, shown=6), monkeypatch)
+    assert saved(store) == set(range(10001, 10013))
+
+
+def test_every_account_gets_its_newest_tweets_before_any_gets_its_oldest(store: Store, monkeypatch, caplog):
+    api = Getxapi({"ada": tweets_of("ada", 10012, 10001), "bob": tweets_of("bob", 20001, 20001)}, shown=6)
     with caplog.at_level(logging.WARNING):
-        run(store, ["ada", "bob"], api, monkeypatch, api_dollars=2 * ONE_PAGE)
-    assert api.asked == [("ada", ""), ("ada", "10008")]
-    assert saved(store) == {*range(10005, 10011), 10001}  # what was paid for is kept, the pinned tweet with it
-    assert state(store, "ada")["api_cursor"] == "10005" and not state(store, "ada")["checked_at"] and not state(store, "bob")["checked_at"]
-    assert "limit for twitterapi.io" in caplog.text and "1 account left for the next run" in caplog.text
+        run(store, ["ada", "bob"], api, monkeypatch, api_dollars=3 * PAGE + 2 * SEARCH)
+    assert [a[:2] for a in api.asked] == [("timeline", "ada"), ("timeline", "ada"), ("timeline", "bob"),
+                                          ("search", "from:ada max_id:10009"), ("search", "from:ada max_id:10006")]
+    assert saved(store) == {*range(10004, 10013), 20001}  # what was paid for is kept
+    assert "@ada: reached the" in caplog.text and "2 accounts left for the next run" in caplog.text
+    assert state(store, "ada")["old_below"] == 10003 and not state(store, "ada")["checked_at"] and not state(store, "bob")["checked_at"]
 
-    api.timelines["ada"] += [api_tweet(10012), api_tweet(10011)]  # posted since that walk began
+    api.timelines["ada"].insert(0, api_tweet(10013))
     api.asked.clear()
     run(store, ["ada", "bob"], api, monkeypatch)
-    # the rest of the walk, without a page of it paid for twice, then what is new, down to where the walk began
-    assert api.asked == [("ada", "10005"), ("ada", "10002"), ("ada", ""), ("ada", "10010"), ("bob", "")]
-    assert saved(store) == {*range(10001, 10013), 20001}
-    assert state(store, "ada")["api_newest"] == 10012 and state(store, "ada")["api_cursor"] is None and state(store, "bob")["checked_at"]
+    assert [a for a in api.asked if "ada" in a[1]] == [
+        ("timeline", "ada", ""), ("timeline", "ada", "10011"),
+        ("search", "from:ada max_id:10003"), ("search", "from:ada max_id:10000"), ("search", "from:ada max_id:10000")]
+    assert saved(store) == {*range(10001, 10014), 20001} and state(store, "ada")["checked_at"] and state(store, "bob")["checked_at"]
 
 
-def test_each_page_is_saved_before_the_next_is_asked_for(store: Store, monkeypatch, caplog):
-    api = Twitterapi({"ada": [api_tweet(tid) for tid in range(10010, 10000, -1)]})
-    api.refused.add(("ada", "10005"))
-    with caplog.at_level(logging.ERROR):
-        run(store, ["ada"], api, monkeypatch)
-    assert "@ada: twitterapi.io failed" in caplog.text and saved(store) == set(range(10005, 10011))
-    assert state(store, "ada")["api_cursor"] == "10005" and state(store, "ada")["api_top"] == 10010
-    api.refused.clear()
+def test_a_timeline_cut_short_is_carried_on_and_then_what_is_new_is_taken(store: Store, monkeypatch, caplog):
+    api = Getxapi({"ada": tweets_of("ada", 10010, 10001)})
+    with caplog.at_level(logging.WARNING):
+        run(store, ["ada"], api, monkeypatch, api_dollars=2 * PAGE)
+    assert saved(store) == set(range(10005, 10011)) and "limit for GetXAPI" in caplog.text  # each page is saved as it comes
+    now = state(store, "ada")
+    assert (now["api_cursor"], now["api_top"], now["api_low"], now["api_newest"], now["checked_at"]) == ("10005", 10010, 10007, None, None)
+
+    api.timelines["ada"][:0] = tweets_of("ada", 10012, 10011)  # posted since that walk began
     api.asked.clear()
     run(store, ["ada"], api, monkeypatch)
-    assert api.asked[:2] == [("ada", "10005"), ("ada", "10002")] and saved(store) == set(range(10001, 10011))
+    # the rest of the walk, without a page of it paid for twice, then what is new, down to where the walk began
+    assert [a[2] for a in api.asked if a[0] == "timeline"] == ["10005", "10002", "", "10010"]
+    assert saved(store) == set(range(10001, 10013)) and state(store, "ada")["api_newest"] == 10012 and state(store, "ada")["checked_at"]
+
+
+def test_a_place_getxapi_no_longer_takes_is_carried_on_by_the_search(store: Store, monkeypatch):
+    api = Getxapi({"ada": tweets_of("ada", 10010, 10001)})
+    run(store, ["ada"], api, monkeypatch, api_dollars=2 * PAGE)
+    api.fails["timeline", "ada", "10005"] = (400, 1)
+    api.asked.clear()
+    run(store, ["ada"], api, monkeypatch)
+    assert [a[1:] for a in api.asked][:3] == [("ada", "10005"), ("ada", ""), ("from:ada max_id:10007",)]  # not from the top again
+    assert saved(store) == set(range(10001, 10011)) and state(store, "ada")["checked_at"]
+
+
+def test_more_new_tweets_than_the_timeline_shows_are_searched_for_too(store: Store, monkeypatch):
+    api = Getxapi({"ada": tweets_of("ada", 10003, 10001)}, shown=3)
+    run(store, ["ada"], api, monkeypatch)
+    api.timelines["ada"] = tweets_of("ada", 10012, 10001)
+    api.asked.clear()
+    run(store, ["ada"], api, monkeypatch)
+    assert api.asked[:2] == [("timeline", "ada", ""), ("search", "from:ada max_id:10012 since_id:10003")]
+    assert saved(store) == set(range(10001, 10013)) and state(store, "ada")["old_above"] is None
+    assert all("since_id:10003" in a[1] for a in api.asked[1:])
 
 
 def test_a_timeline_that_ends_by_repeating_its_last_page_is_finished(store: Store, monkeypatch):
-    api = Twitterapi({"ada": [api_tweet(tid) for tid in range(10005, 10000, -1)]}, repeats_at_the_end=True)
-    run(store, ["ada"], api, monkeypatch, api_dollars=100 * ONE_PAGE)
-    assert api.asked == [("ada", ""), ("ada", "10003"), ("ada", "10001r1")]  # not page after page until the money is gone
-    assert saved(store) == set(range(10001, 10006))
-    assert state(store, "ada")["api_newest"] == 10005 and state(store, "ada")["api_cursor"] is None and state(store, "ada")["checked_at"]
-    api.asked.clear()
+    api = Getxapi({"ada": tweets_of("ada", 10005, 10001)}, repeats_at_the_end=True)
     run(store, ["ada"], api, monkeypatch)
-    assert api.asked == [("ada", "")]
+    assert [a[2] for a in api.asked if a[0] == "timeline"] == ["", "10003", "10001r1"]  # not page after page until the money is gone
+    assert saved(store) == set(range(10001, 10006)) and state(store, "ada")["checked_at"]
 
 
-def test_an_account_twitterapi_does_not_have_holds_up_nothing(store: Store, monkeypatch, caplog):
-    api = Twitterapi({"bob": [api_tweet(20001, "bob")]})
+def test_a_search_that_finds_nothing_is_made_again_before_that_is_believed(store: Store, monkeypatch):
+    api = Getxapi({"ada": tweets_of("ada", 10010, 10001)}, shown=3)
+    api.empty = ["from:ada max_id:10007"]
+    run(store, ["ada"], api, monkeypatch)
+    assert saved(store) == set(range(10001, 10011))
+
+
+def test_a_search_that_is_down_costs_one_try_and_leaves_the_older_tweets_for_later(store: Store, monkeypatch, caplog):
+    api = Getxapi({"ada": tweets_of("ada", 10010, 10001), "bob": tweets_of("bob", 20010, 20001)}, shown=3)
+    api.fails["search",] = (429, 99)
     with caplog.at_level(logging.WARNING):
-        run(store, ["gone", "bob"], api, monkeypatch)
-    assert saved(store) == {20001} and caplog.text.count("@gone: twitterapi.io says: user not found") == 1
+        run(store, ["ada", "bob"], api, monkeypatch)
+    assert saved(store) == {10008, 10009, 10010, 20008, 20009, 20010}  # both timelines are still taken
+    assert [a[0] for a in api.asked].count("search") == twitter.MAX_RETRIES and "2 accounts left" in caplog.text
+    api.fails.clear()
+    run(store, ["ada", "bob"], api, monkeypatch)
+    assert saved(store) == {*range(10001, 10011), *range(20001, 20011)}
 
 
-def test_a_place_twitterapi_no_longer_takes_starts_the_walk_again(store: Store, monkeypatch):
-    api = Twitterapi({"ada": [api_tweet(tid) for tid in range(10004, 10000, -1)]})
-    accounts._remember(store, "ada", api_cursor="expired", api_top=10004)
-    run(store, ["ada"], api, monkeypatch)
-    assert api.asked == [("ada", "expired"), ("ada", ""), ("ada", "10002")] and saved(store) == {10001, 10002, 10003, 10004}
+def test_an_account_getxapi_cannot_read_holds_up_nothing(store: Store, monkeypatch, caplog):
+    api = Getxapi({"bob": tweets_of("bob", 20001, 20001), "shy": []})
+    api.fails["timeline", "shy", ""] = (403, 1)
+    with caplog.at_level(logging.WARNING):
+        run(store, ["gone", "shy", "bob"], api, monkeypatch)
+    assert saved(store) == {20001} and "@gone: GetXAPI says: User not found" in caplog.text and "@shy: GetXAPI says: no" in caplog.text
+    assert "left for the next run" not in caplog.text
+
+
+def test_once_the_credit_is_gone_nothing_more_is_asked_and_nothing_is_marked(store: Store, monkeypatch, caplog):
+    api = Getxapi({"ada": tweets_of("ada", 10010, 10001), "bob": tweets_of("bob", 20001, 20001)})
+    api.fails["timeline", "ada", "10008"] = (402, 9)
+    store.add([route("https://x.com/cy/status/30001")])
+    with caplog.at_level(logging.WARNING):
+        run(store, ["ada", "bob"], api, monkeypatch)
+    assert len(api.asked) == 2 and saved(store) == {10008, 10009, 10010}
+    assert caplog.text.count("no credit left") == 1 and "1 tweets wait" in caplog.text
+    assert store.db.execute("SELECT status FROM urls WHERE doc_key = 'tweet:30001'").fetchone() == ("pending",)
+
+
+def test_a_walk_twitterapi_io_finished_still_counts_and_its_cursors_do_not(tmp_path: Path):
+    Store(tmp_path / "data").close()
+    db = sqlite3.connect(tmp_path / "data" / "manifest.sqlite")
+    db.executescript("""DROP TABLE twitter_accounts; CREATE TABLE twitter_accounts (handle TEXT PRIMARY KEY, checked_at TEXT,
+        api_newest INTEGER, api_cursor TEXT, api_top INTEGER, scry_after INTEGER, scry_count INTEGER);
+        INSERT INTO twitter_accounts VALUES ('ada', '2026-12-01', 10005, 'DAAB', 10009, 10004, 4);""")
+    db.close()
+    for cursor in (None, "DAAC"):  # the second time, the cursor is GetXAPI's own and stays
+        s = Store(tmp_path / "data")
+        assert state(s, "ada") == {"checked_at": "2026-12-01", "api_newest": 10005, "api_cursor": cursor, "api_top": None, "api_low": None,
+                                   "old_below": None, "old_above": None, "scry_after": 10004, "scry_count": 4}
+        accounts._remember(s, "ada", api_cursor="DAAC")
+        s.commit()
+        s.close()
 
 
 # -- Scry, stood in for by its own queries ---------------------------------------------------------
@@ -385,21 +494,25 @@ def test_a_tweet_too_long_for_one_answer_comes_in_pieces(store: Store, monkeypat
     assert doc(store, 10003)[1].endswith("\n\n" + "x" * 300)  # a length that is exactly a number of pieces
 
 
-def test_with_both_turned_on_scry_adds_what_twitterapi_did_not_have(store: Store, monkeypatch):
-    api = Twitterapi({"ada": [api_tweet(tid) for tid in (10005, 10004, 10003)]})
+def test_with_both_turned_on_scry_goes_first_and_getxapi_adds_the_rest(store: Store, monkeypatch):
+    whole = api_tweet(10003, text="RT @bob: it goes o…", retweeted_tweet=api_tweet(777, "bob", "it goes on and on"))
+    api = Getxapi({"ada": [api_tweet(10006), api_tweet(10005), api_tweet(10004)]})
+    api.others["10003"] = whole  # a retweet too old for the timeline, which no search finds
     scry = Scry(monkeypatch)
-    scry.account(ADA, "ada", "Ada L", {10001: "deleted since", 10002: "also deleted", 10003: "still up", 10004: "still up too"})
+    scry.account(ADA, "ada", "Ada L", {10001: "deleted since", 10002: "RT @bob: deleted, and cut sh…", 10003: "RT @bob: it goes o…", 10004: "still up"})
     run(store, ["ada"], api, monkeypatch)
-    assert saved(store) == {10001, 10002, 10003, 10004, 10005} and scry.asked == [(ADA, [10001, 10002])]
-    assert scry.collect_asked == []  # twitterapi.io has the timeline, so Scry isn't asked to walk it too
-    assert [doc(store, tid)[0]["source"] for tid in (10001, 10003, 10005)] == ["tweet:scry", "tweet:twitterapi", "tweet:twitterapi"]
+    assert saved(store) == set(range(10001, 10007)) and scry.asked == [(ADA, [10001, 10002, 10003, 10004])]
+    assert api.asked[0] == ("lookup", ("10002", "10003"))  # only what Scry has cut short
+    assert doc(store, 10003)[1].endswith("Retweeted @bob:\n\n> it goes on and on") and doc(store, 10002)[1].endswith("deleted, and cut sh…")
+    assert [doc(store, tid)[0]["source"].split(":")[1] for tid in range(10001, 10007)] == ["scry", "scry", "getxapi", "scry", "getxapi", "getxapi"]
+    assert scry.collect_asked == []  # GetXAPI has the timeline, so Scry isn't asked to walk it too
 
 
 def test_with_neither_turned_on_the_accounts_are_skipped(store: Store, monkeypatch, caplog):
     scry = Scry(monkeypatch)
     scry.account(ADA, "ada", "Ada L", {10001: "a tweet"})
     with caplog.at_level(logging.WARNING):
-        run(store, ["ada"], use_scry=False)  # Scry has a key but is turned off, and twitterapi.io has no key
+        run(store, ["ada"], use_scry=False)  # Scry has a key but is turned off, and GetXAPI has no key
     assert saved(store) == set() and "1 account skipped" in caplog.text and scry.listed == 0 and scry.collect_asked == []
 
 
@@ -419,7 +532,50 @@ def test_saved_links_are_looked_up_in_scry_until_its_money_runs_out(store: Store
     assert status()[10005] == "failed:not_in_scry"
 
 
+def test_an_error_never_marks_a_tweet_as_deleted(store: Store, monkeypatch, caplog):
+    api = Getxapi({"ada": tweets_of("ada", 10003, 10001)})
+    store.add([route(f"https://x.com/ada/status/{tid}") for tid in (10001, 10002, 10003)])
+    for status in (400, 403, 404, 429, 500):
+        api.fails["lookup",] = (status, 99)
+        run(store, [], api, monkeypatch)
+        assert store.db.execute("SELECT DISTINCT status FROM urls").fetchall() == [("pending",)]
+    api.fails.clear()
+    run(store, [], api, monkeypatch)
+    assert saved(store) == {10001, 10002, 10003}
+
+
+def test_getxapi_is_asked_a_hundred_at_a_time_for_what_scry_lacks(store: Store, monkeypatch, caplog):
+    scry = Scry(monkeypatch)
+    scry.account(ADA, "ada", "Ada L", {10001: "one", 10002: "RT @bob: Scry has this one, cut sh…"})
+    api = Getxapi({"ada": tweets_of("ada", 10250, 10001)})
+    api.silent.add("10249")
+    ids = [*range(10001, 10252), 2**63]  # the last two: a tweet that's gone, and a link with an impossible id
+    store.add([route(f"https://x.com/ada/status/{tid}") for tid in ids])
+    with caplog.at_level(logging.WARNING):
+        run(store, [], api, monkeypatch)
+    assert all(kind == "lookup" for kind, _ in api.asked) and max(len(asked) for _, asked in api.asked) == 100
+    assert not {"10001", "10002"} & {tid for _, asked in api.asked for tid in asked}  # Scry's copy is the one that's kept
+    assert doc(store, 10001)[0]["source"] == "tweet:scry" and doc(store, 10003)[0]["source"] == "tweet:getxapi"
+    status = dict(store.db.execute("SELECT substr(doc_key, 7), status || ':' || COALESCE(reason, '') FROM urls"))
+    assert status.pop("10251") == status.pop(str(2**63)) == "failed:not_found"
+    assert status.pop("10249") == "pending:" and set(status.values()) == {"ok:"}  # not answered for, so not taken for deleted
+    assert "1 tweets wait" in caplog.text
+
+
 # -- the page --------------------------------------------------------------------------------------
+
+def test_what_was_set_and_queued_for_twitterapi_io_goes_to_getxapi(store: Store):
+    (store.out / "ui.json").write_text(json.dumps({"options": {"twitterapi_dollars": 2}}))
+    assert ui.load_config(store.out)["options"]["getxapi_dollars"] == 2
+    db = review.connect(store.out)
+    db.executemany("INSERT INTO decisions (doc_id, decision, method, applied_at) VALUES (?, 'refetch', 'twitterapi', ?)",
+                   [("a", None), ("b", "2026-11-01")])
+    db.commit()
+    db.close()
+    db = review.connect(store.out)
+    assert db.execute("SELECT method FROM decisions ORDER BY doc_id").fetchall() == [("getxapi",), ("twitterapi",)]
+    db.close()
+
 
 def test_the_page_says_what_a_tweet_folder_holds_and_counts_its_accounts(store: Store, tmp_path: Path):
     folder = tmp_path / "tweets"

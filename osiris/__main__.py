@@ -115,7 +115,7 @@ async def _run_lanes(store: Store, args: argparse.Namespace, lanes: list[str],
 
     jobs = {
         "twitter": lambda: run_twitter(store, use_scry=not args.no_scry_tweets, accounts=args.accounts,
-                                       scry_dollars=args.scry_tweets_max_dollars, api_dollars=args.twitterapi_max_dollars),
+                                       scry_dollars=args.scry_tweets_max_dollars, api_dollars=args.getxapi_max_dollars),
         "arxiv": lambda: run_arxiv(store, pool, args.keep_raw_pdfs, full_text=not args.no_arxiv_fulltext,
                                    refetch_pdfs=args.refetch_arxiv_pdfs,
                                    scry_dollars=args.scry_arxiv_max_dollars if args.scry_arxiv else None),
@@ -432,7 +432,7 @@ def cmd_ocr(args: argparse.Namespace) -> None:
         store.close()
 
 
-BILLED_KEY = "TWITTERAPI_IO_KEY"
+BILLED_KEY = "GETXAPI_KEY"
 
 
 async def _run_fixes(store: Store, args: argparse.Namespace) -> None:
@@ -481,13 +481,13 @@ async def _fix(store: Store, args: argparse.Namespace, method: str, docs: list[t
     if method == "again":  # a normal run, seeing only these documents
         await _run_lanes(store, args, sorted({lane for _, lane in docs}), {})
         return
-    if method == "twitterapi":
+    if method == "getxapi":
         if not billed:
-            log.warning("fixes: %s isn't set, so %d tweets weren't looked up on twitterapi.io", BILLED_KEY, len(keys))
+            log.warning("fixes: %s isn't set, so %d tweets weren't looked up on GetXAPI", BILLED_KEY, len(keys))
             return
         os.environ[BILLED_KEY] = billed
         try:
-            await run_twitter(store, use_scry=False, api_dollars=args.twitterapi_max_dollars)
+            await run_twitter(store, use_scry=False, api_dollars=args.getxapi_max_dollars)
         finally:
             os.environ.pop(BILLED_KEY, None)
         return
@@ -773,17 +773,17 @@ def main() -> None:
     run.add_argument("--user-agent", help="browser User-Agent to send; match the browser the cookies came from")
     run.add_argument("--contact", help="email/URL appended to the User-Agent sent to Wikimedia sites")
     run.add_argument("--no-scry-tweets", action="store_true",
-                     help="don't look tweets up in Scry: only twitterapi.io, if keyed, and otherwise they stay pending")
+                     help="don't look tweets up in Scry: only GetXAPI, if keyed, and otherwise they stay pending")
     run.add_argument("--scry-tweets-max-dollars", type=float, default=twitter.SCRY_DOLLARS, metavar="N",
                      help="stop taking tweets from Scry once a run has spent this much on them; the rest wait for the "
                           "next run (default %(default)s)")
     run.add_argument("--twitter-accounts", action="append", default=[], metavar="PATH",
                      help="also save every tweet of the accounts in this list: a .txt file of usernames, one per line, "
                           "or a folder with such a file named accounts.txt at its top (repeatable). They come from "
-                          f"twitterapi.io if {BILLED_KEY} is set, and from Scry if it has a key and isn't turned off; "
+                          f"Scry if it has a key and isn't turned off, and the rest from GetXAPI if {BILLED_KEY} is set; "
                           "with neither, they're skipped. Each run takes what's new")
-    run.add_argument("--twitterapi-max-dollars", type=float, default=accounts.API_DOLLARS, metavar="N",
-                     help="stop taking accounts' tweets from twitterapi.io once a run has spent about this much; the "
+    run.add_argument("--getxapi-max-dollars", type=float, default=accounts.API_DOLLARS, metavar="N",
+                     help="stop taking accounts' tweets from GetXAPI once a run has spent about this much; the "
                           "next run carries on (default %(default)s)")
     run.add_argument("--substacks", action="append", default=[], metavar="PATH",
                      help="also fetch every post of the Substacks in this list: a .txt file with one Substack per line, "

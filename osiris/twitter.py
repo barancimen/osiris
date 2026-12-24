@@ -4,9 +4,9 @@
    configured (SCRY_API_KEY in .env). Scry lets about 35 KB of tweets out per query and
    charges for what a day takes past about 2,000 tweets, so tweets are asked for a few
    dozen at a time, and a run stops asking once it has spent --scry-tweets-max-dollars.
-2. twitterapi.io's batch lookup for the tweets Scry lacks, only when TWITTERAPI_IO_KEY is
-   set (it bills per tweet). Without it those tweets are recorded as not_in_scry, ready
-   for --retry-failed later.
+2. GetXAPI's batch lookup for the tweets Scry lacks, only when GETXAPI_KEY is set (it bills
+   per request, whatever comes back). Without it those tweets are recorded as not_in_scry,
+   ready for --retry-failed later.
 
 Before either, the accounts listed with --twitter-accounts get all their tweets (accounts.py).
 """
@@ -14,6 +14,7 @@ Before either, the accounts listed with --twitter-accounts get all their tweets 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from collections.abc import Iterable
@@ -26,12 +27,14 @@ from .store import Store
 
 log = logging.getLogger(__name__)
 
-BASE_URL = "https://api.twitterapi.io"
-BATCH = 50  # API maximum; more returns HTTP 400
-PAGE_DELAY = 0.5  # same pacing as fetch_tweets.py
+BASE_URL = "https://api.getxapi.com"
+LOOKUP = "/twitter/tweet/batch_detail"
+LOOKUP_NANODOLLARS = 2_000_000  # $0.002 a request, for 1 tweet or 100
+BATCH = 100  # the most it takes at once; more returns HTTP 400
 MAX_RETRIES = 5
 RETRY_BACKOFF = 2.0
-KEY_ENV = "TWITTERAPI_IO_KEY"
+MAX_WAIT = 60.0  # seconds: the longest wait it can ask for before a retry
+KEY_ENV = "GETXAPI_KEY"
 SLICE = 2000  # waiting tweets looked up and saved at a time, so a stopped run keeps what it has
 SCRY_DOLLARS = 1.0
 SCRY_BATCH = 80  # tweets asked for at once: Scry refuses a result much over 35 KB of them
@@ -53,24 +56,74 @@ SCRY_COLUMNS = SCRY_FACTS + "".join(f", {found} AS {name}" for name, found in SC
 SCRY_PIECE = 6000  # characters of one long text asked for at once: under 35 KB in any script
 
 
-async def _api_get(session: aiohttp.ClientSession, path: str, params: dict) -> dict:
-    """Single API call with retries on 429/5xx/network errors."""
-    last_exc: Exception | None = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            async with session.get(f"{BASE_URL}{path}", params=params) as resp:
-                if resp.status == 429 or resp.status >= 500:
-                    last_exc = aiohttp.ClientResponseError(resp.request_info, resp.history, status=resp.status)
-                else:
-                    resp.raise_for_status()
-                    return await resp.json(content_type=None)
-        except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
-            last_exc = e
-        if attempt < MAX_RETRIES:
+class GetxError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+        self.message = message
+
+
+class GetxApi:
+    """GetXAPI, asked one thing at a time. Once it refuses the key or has no credit left, `refused` is
+    set and nothing more should be asked of it in this run."""
+
+    def __init__(self, session: aiohttp.ClientSession, key: str):
+        self.session = session
+        self.headers = {"Authorization": f"Bearer {key}"}
+        self.refused = False
+
+    async def get(self, path: str, params: dict) -> dict:
+        """One answer, asked for again after a 429, a 5xx or a network error, none of which are billed."""
+        last_exc: Exception | None = None
+        for attempt in range(1, MAX_RETRIES + 1):
             delay = RETRY_BACKOFF**attempt
-            log.warning("twitter: retry %d/%d in %.0fs: %s", attempt, MAX_RETRIES, delay, last_exc)
-            await asyncio.sleep(delay)
-    raise last_exc  # type: ignore[misc]
+            try:
+                async with self.session.get(f"{BASE_URL}{path}", params=params, headers=self.headers,
+                                            timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                    try:
+                        data = json.loads(await resp.text())
+                    except ValueError:
+                        data = None
+                    if resp.status == 200:
+                        if not isinstance(data, dict):
+                            raise ValueError("GetXAPI sent something that isn't an answer")
+                        return data
+                    data = data if isinstance(data, dict) else {}
+                    e = GetxError(resp.status, str(data.get("error") or resp.reason or "no reason given"))
+                    if resp.status in (401, 402):
+                        self.refused = True
+                        log.error("twitter: GetXAPI %s, so nothing more is asked of it in this run (%s)",
+                                  f"doesn't accept the key in {KEY_ENV}" if resp.status == 401 else "has no credit left for this key", e)
+                    if resp.status != 429 and resp.status < 500:
+                        raise e
+                    last_exc = e
+                    asked_for = str(data.get("retry_after") or resp.headers.get("Retry-After") or "")
+                    if asked_for.isdigit():
+                        delay = max(delay, min(int(asked_for), MAX_WAIT))
+            except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
+                last_exc = e
+            if attempt < MAX_RETRIES:
+                log.log(logging.WARNING if attempt > 1 else logging.INFO, "twitter: GetXAPI: retry %d/%d in %.0fs: %s",
+                        attempt, MAX_RETRIES, delay, last_exc or "no answer")
+                await asyncio.sleep(delay)
+        raise last_exc  # type: ignore[misc]
+
+    async def lookup(self, ids: list[str]) -> tuple[dict[str, dict], set[str]]:
+        """(the tweets it has among up to BATCH ids, the ids it says it can't return: deleted, protected or suspended)."""
+        body = (await self.get(LOOKUP, {"tweet_ids": ",".join(ids)})).get("data") or {}
+        return {t["id"]: t for t in getx_tweets(body.get("tweets"))}, {str(tid) for tid in body.get("not_found") or []}
+
+
+GETX_ERRORS = (GetxError, aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def getx_tweets(found) -> list[dict]:
+    """The tweets in an answer from GetXAPI, whose fields are twitterapi.io's. X writes &, < and > as HTML."""
+    def plain(t: dict) -> dict:
+        text = str(t.get("text") or "").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+        return {**t, "text": text, **{k: plain(t[k]) for k in ("retweeted_tweet", "quoted_tweet") if isinstance(t.get(k), dict)}}
+
+    return [{**plain(t), "id": str(t["id"])} for t in found or [] if isinstance(t, dict) and str(t.get("id") or "").isdigit()]
 
 
 def _tweet_markdown(t: dict) -> tuple[dict, str]:
@@ -115,7 +168,7 @@ class Saver:
         return f"tweet:{tweet_id}" in self.settled
 
     def save(self, tweets: Iterable[dict], source: str) -> int:
-        """Tweets in twitterapi.io's shape. Returns how many were written."""
+        """Tweets in the shape _tweet_markdown reads, GetXAPI's. Returns how many were written."""
         tweets = [t for t in tweets if str(t.get("id") or "").isdigit()]
         new = []
         for t in tweets:
@@ -230,7 +283,7 @@ class ScryTweets:
 
 async def _from_scry(scry: ScryTweets, ids: list[str],
                      author: tuple[str, str, str | None] | None = None) -> tuple[dict[str, dict], list[str]]:
-    """(tweets from Scry's archive in twitterapi.io's shape, so one renderer serves both; the ids
+    """(tweets from Scry's archive in GetXAPI's shape, so one renderer serves both; the ids
     not asked about because the money or the daily limit ran out). `author`: (id, username, name)
     when the ids are all one account's."""
     tweets, left = await scry.rows(ids, author[0] if author else None)
@@ -297,23 +350,27 @@ async def scry_names(client: ScryClient, author_ids: list[str]) -> dict[str, tup
         f" GROUP BY author_id LIMIT {len(author_ids)}", max_seconds=120)} if author_ids else {}
 
 
-async def _from_twitterapi(api_key: str, ids: list[str]) -> tuple[dict[str, dict], set[str]]:
-    """(tweets found, ids whose batch failed and so stay unresolved)."""
-    found, unresolved = {}, set()
-    timeout = aiohttp.ClientTimeout(total=60)
-    async with aiohttp.ClientSession(headers={"X-API-Key": api_key}, timeout=timeout) as session:
-        for i in range(0, len(ids), BATCH):
-            batch = ids[i : i + BATCH]
-            try:
-                data = await _api_get(session, "/twitter/tweets", {"tweet_ids": ",".join(batch)})
-            except Exception as e:
-                log.error("twitter: twitterapi.io batch %d failed, left pending: %s", i // BATCH, e)
-                unresolved.update(batch)
-                continue
-            for t in data.get("tweets") or []:
-                found[str(t.get("id"))] = t
-            await asyncio.sleep(PAGE_DELAY)
-    return found, unresolved
+async def _from_getxapi(api: GetxApi, ids: list[str]) -> tuple[dict[str, dict], set[str]]:
+    """(tweets found, ids GetXAPI says it can't return). An id in neither wasn't answered for, and waits."""
+    found: dict[str, dict] = {}
+    gone: set[str] = set()
+    todo = [ids[i : i + BATCH] for i in range(0, len(ids), BATCH)]
+    while todo and not api.refused:
+        batch = todo.pop(0)
+        try:
+            got, missing = await api.lookup(batch)
+        except GETX_ERRORS as e:
+            if "invalid id" not in getattr(e, "message", "").lower():
+                if not api.refused:
+                    log.error("twitter: GetXAPI couldn't look up %d tweets, so they wait: %s", len(batch), e)
+            elif len(batch) > 1:  # one id it can't read fails the whole batch, unbilled: find it
+                todo[:0] = [batch[: len(batch) // 2], batch[len(batch) // 2 :]]
+            else:
+                gone.update(batch)
+            continue
+        found.update(got)
+        gone |= missing
+    return found, gone
 
 
 async def run_twitter(store: Store, use_scry: bool = True, accounts: Iterable[str] = (),
@@ -323,26 +380,27 @@ async def run_twitter(store: Store, use_scry: bool = True, accounts: Iterable[st
     accounts = list(accounts)
     async with aiohttp.ClientSession() as session:
         scry = ScryTweets(ScryClient(session, scry_key), scry_dollars) if scry_key else None
+        api = GetxApi(session, api_key) if api_key else None
         if accounts:
             from .accounts import run_accounts
 
-            await run_accounts(store, accounts, scry, api_key, api_dollars)
+            await run_accounts(store, accounts, scry, api, api_dollars)
         pending = store.pending("twitter")
         if not pending:
             return
         ids = [key.split(":", 1)[1] for key, _ in pending]
-        if not scry and not api_key:
+        if not scry and not api:
             log.warning("twitter: %s and %s not set; leaving %d tweets pending",
                         "Scry has no key" if use_scry else "Scry is turned off", KEY_ENV, len(ids))
             return
-        await _look_up(store, ids, scry, api_key)
+        await _look_up(store, ids, scry, api)
 
 
-async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api_key: str | None) -> None:
+async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api: GetxApi | None) -> None:
     asked = in_scry = waiting = 0
     for start in range(0, len(ids), SLICE):
         part = ids[start : start + SLICE]
-        if not api_key and (scry is None or scry.spent):
+        if (api is None or api.refused) and (scry is None or scry.spent):
             waiting += len(ids) - start
             break
         found: dict[str, tuple[dict, str]] = {}
@@ -358,11 +416,11 @@ async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api_ke
                 log.error("twitter: Scry lookup failed: %s", e)
                 scry = None  # for the rest of the run
         missing = [tid for tid in part if tid not in found]
-        unresolved: set[str] = set()
-        if missing and api_key:
-            log.info("twitter: looking up %d tweets on twitterapi.io (%d calls)", len(missing), -(-len(missing) // BATCH))
-            tweets, unresolved = await _from_twitterapi(api_key, missing)
-            found.update((tid, (t, "twitterapi")) for tid, t in tweets.items())
+        gone: set[str] = set()
+        if missing and api and not api.refused:
+            log.info("twitter: looking up %d tweets on GetXAPI, %d in each request", len(missing), BATCH)
+            tweets, gone = await _from_getxapi(api, missing)
+            found.update((tid, (t, "getxapi")) for tid, t in tweets.items())
         for tid in part:
             if tid in found:
                 tweet, source = found[tid]
@@ -370,20 +428,18 @@ async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api_ke
                 meta["source"] = f"tweet:{source}"
                 chars = store.write_doc(f"tweet:{tid}", meta, body)
                 store.record(f"tweet:{tid}", "ok", chars=chars, final_url=meta["url"], http_status=200)
-            elif tid in unresolved:
-                continue
-            elif api_key:
+            elif tid in gone:
                 store.record(f"tweet:{tid}", "failed", "not_found")  # deleted, protected or suspended
-            elif tid not in unasked:
+            elif not api and tid not in unasked:
                 store.record(f"tweet:{tid}", "failed", "not_in_scry")
             else:
                 waiting += 1
         store.commit()
     if asked:
         log.info("twitter: %d of %d tweets found in Scry's archive", in_scry, asked)
-    if scry and scry.spent and waiting:
+    if scry and scry.spent and waiting and not api:
         log.warning("twitter: reached %s; %d tweets wait for the next run", scry.limit, waiting)
     elif waiting:
-        log.info("twitter: %d tweets wait for the next run", waiting)
-    if in_scry < asked and not api_key:
-        log.info("twitter: %d tweets not in Scry; set %s to look them up on twitterapi.io", asked - in_scry, KEY_ENV)
+        log.log(logging.WARNING if api else logging.INFO, "twitter: %d tweets wait for the next run", waiting)
+    if in_scry < asked and not api:
+        log.info("twitter: %d tweets not in Scry; set %s to look them up on GetXAPI", asked - in_scry, KEY_ENV)

@@ -48,7 +48,7 @@ PAGE = Path(__file__).with_name("ui.html")
 LANES = ("twitter", "arxiv", "stackexchange", "reddit", "hackernews", "lesswrong", "github", "localfile", "generic", "youtube")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 DOC_ID = re.compile(r"^[0-9a-f]{16}$")
-BILLED_KEY = "TWITTERAPI_IO_KEY"
+BILLED_KEY = "GETXAPI_KEY"
 FETCHING_JOBS = ("Archive", "Fixes")  # jobs whose failures the page reports as this run's
 MAX_BODY = 400_000  # characters of a document sent to the page; the raw link has the rest
 PAGE_SIZE = 100
@@ -84,7 +84,7 @@ DEFAULT_CONFIG = {
                 "scry_crawl": False, "scry_crawl_dollars": 1, "log_font_px": 10,
                 "contact": "", "youtube_pace_updated": True, "youtube_delay_min": DEFAULT_DELAY[0], "youtube_delay_max": DEFAULT_DELAY[1],
                 "scry_twitter": True, "billed_twitter": False, "scry_twitter_dollars": twitter.SCRY_DOLLARS,
-                "twitterapi_dollars": accounts.API_DOLLARS, "advanced_open": True, "picker_dirs": {},
+                "getxapi_dollars": accounts.API_DOLLARS, "advanced_open": True, "picker_dirs": {},
                 "host_limits": [{"pattern": BUILT_IN_HOST_LIMIT, "at_once": 1, "seconds": 20}], "scholar_pace_updated": True,
                 **tuning.FLAG_DEFAULTS, **{knob.option: knob.default for knob in tuning.KNOBS},
                 "session_buddy_sessions": True, "session_buddy_history": False,  # what is read from Session Buddy files
@@ -444,6 +444,8 @@ def load_config(out: Path) -> dict:
         options.setdefault("keep_raw_pdfs", options.pop("keep_raw"))
     if "audit_after" in options:  # its name before review was called review everywhere
         options.setdefault("review_after", options.pop("audit_after"))
+    if "twitterapi_dollars" in options:  # the service before GetXAPI, shut down in December 2026
+        options.setdefault("getxapi_dollars", options.pop("twitterapi_dollars"))
     if isinstance(options.get("lanes"), list) and "forum_lanes_offered" not in options:  # saved before they existed
         options["lanes"] = [*options["lanes"], *FORUM_LANES]
     config["options"].update({k: v for k, v in options.items() if k in config["options"]})
@@ -679,7 +681,7 @@ async def state(request: web.Request) -> web.Response:
 
 
 def _keys() -> dict[str, bool]:
-    return {"Scry": bool(load_key()), "GitHub": bool(load_token()), "twitterapi.io": bool(os.environ.get(BILLED_KEY)),
+    return {"Scry": bool(load_key()), "GitHub": bool(load_token()), "GetXAPI": bool(os.environ.get(BILLED_KEY)),
             "Stack Exchange": bool(os.environ.get("STACKEXCHANGE_KEY")), "DeepSeek": bool(os.environ.get(llm_summary.KEY_ENV))}
 
 
@@ -1032,7 +1034,7 @@ async def start_archive(request: web.Request) -> web.Response:
     # lists of accounts in the tweet folders: the run takes all their tweets (not in _run_args: fixes never do)
     tweet_folders = [Path(p).expanduser() for p in config["tweets"]]
     account_args = [arg for folder in tweet_folders for arg in ("--twitter-accounts", str(folder))]
-    account_args += ["--twitterapi-max-dollars", f"{_number(options, 'twitterapi_dollars', float, 0, accounts.API_DOLLARS):g}"]
+    account_args += ["--getxapi-max-dollars", f"{_number(options, 'getxapi_dollars', float, 0, accounts.API_DOLLARS):g}"]
     # and of Substacks in the tab-backup folders: the run takes all their posts
     backup_folders = [Path(p).expanduser() for p in config["backups"]]
     substack_args = [arg for folder in backup_folders if (folder / substack.LIST_NAME).is_file()
@@ -1089,7 +1091,7 @@ async def start_archive(request: web.Request) -> web.Response:
         if options.get("review_after", True):
             await j.run("Checking for garbage", j.osiris("review", "scan"))
 
-    # twitterapi.io bills per tweet, so a run only sees that key when you've said so
+    # GetXAPI bills per request, so a run only sees that key when you've said so
     job.start("Archive", flow, env={} if options.get("billed_twitter") else {BILLED_KEY: None})
     return web.json_response({"ok": True})
 
@@ -1142,7 +1144,7 @@ def _start_fixes(app: web.Application, keep_log: bool = False) -> None:
     run_args = _run_args(load_config(out)["options"], empty, every_lane=True)  # your settings, for any source
     db = review.connect(out)
     try:
-        billed = db.execute("SELECT 1 FROM decisions WHERE decision = 'refetch' AND method = 'twitterapi'"
+        billed = db.execute("SELECT 1 FROM decisions WHERE decision = 'refetch' AND method = 'getxapi'"
                             " AND applied_at IS NULL LIMIT 1").fetchone() is not None
     finally:
         db.close()
@@ -1156,7 +1158,7 @@ def _start_fixes(app: web.Application, keep_log: bool = False) -> None:
             for line in await asyncio.to_thread(added.finish):
                 j.log(line)
 
-    # twitterapi.io bills per tweet, so the run only sees that key when you queued a fix that asks for it
+    # GetXAPI bills per request, so the run only sees that key when you queued a fix that asks for it
     job.start("Fixes", flow, env={} if billed else {BILLED_KEY: None}, keep_log=keep_log)
 
 

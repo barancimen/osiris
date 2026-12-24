@@ -91,9 +91,12 @@ CREATE TABLE IF NOT EXISTS input_files (  -- tab backups whose URLs are all in t
 CREATE TABLE IF NOT EXISTS twitter_accounts (  -- accounts whose every tweet is wanted (accounts.py), by lowercase username
     handle     TEXT PRIMARY KEY,
     checked_at TEXT,     -- when a run last got to the end of what its sources have
-    api_newest INTEGER,  -- twitterapi.io: the newest tweet of a walk that finished; the next walk stops there
-    api_cursor TEXT,     -- twitterapi.io: where a walk that was cut short carries on
-    api_top    INTEGER,  -- twitterapi.io: the newest tweet that unfinished walk has seen
+    api_newest INTEGER,  -- GetXAPI: the newest tweet of a walk down the timeline that finished; the next walk stops there
+    api_cursor TEXT,     -- GetXAPI: where a walk that was cut short carries on
+    api_top    INTEGER,  -- GetXAPI: the newest tweet that unfinished walk has seen
+    api_low    INTEGER,  -- GetXAPI: the newest tweet on the last page it read, so everything above that is taken
+    old_below  INTEGER,  -- GetXAPI: tweets from this id down are still to be searched for; NULL when there are none
+    old_above  INTEGER,  -- GetXAPI: and the search can stop at this id, which an earlier walk began at
     scry_after INTEGER,  -- Scry: every tweet it has up to this id has been taken
     scry_count INTEGER   -- Scry: how many tweets it had up to there, to notice older ones turning up later
 );
@@ -137,6 +140,7 @@ MIGRATIONS = {"dedup_key": "ALTER TABLE urls ADD COLUMN dedup_key TEXT",
               "raw_path": "ALTER TABLE urls ADD COLUMN raw_path TEXT",
               "tried": "ALTER TABLE urls ADD COLUMN tried TEXT NOT NULL DEFAULT ''",
               "title": "ALTER TABLE urls ADD COLUMN title TEXT"}
+ACCOUNT_COLUMNS = ("api_low", "old_below", "old_above")  # added to twitter_accounts with GetXAPI
 
 FRONT_MATTER_KEYS = ("id", "url", "final_url", "source", "title", "author", "date", "site", "model", "folder", "fetched_at", "raw")
 FOLDERS_KEY = "bookmark_folders"  # after those: the one value that's a list, of the bookmark folders the document's links are in
@@ -279,6 +283,11 @@ class Store:
         for column, ddl in MIGRATIONS.items():
             if column not in columns:
                 self.db.execute(ddl)
+        if ACCOUNT_COLUMNS[0] not in {row[1] for row in self.db.execute("PRAGMA table_info(twitter_accounts)")}:
+            for column in ACCOUNT_COLUMNS:
+                self.db.execute(f"ALTER TABLE twitter_accounts ADD COLUMN {column} INTEGER")
+            # twitterapi.io, which has shut down, went all the way back, so the walks it finished still count; its cursors don't
+            self.db.execute("UPDATE twitter_accounts SET api_cursor = NULL, api_top = NULL")
         missing = self.db.execute("SELECT url FROM urls WHERE dedup_key IS NULL").fetchall()
         self.db.executemany("UPDATE urls SET dedup_key = ? WHERE url = ?", ((safe_dedup_key(u), u) for (u,) in missing))
         self.db.execute("CREATE INDEX IF NOT EXISTS urls_dedup_key ON urls(dedup_key)")

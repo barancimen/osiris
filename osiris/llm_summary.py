@@ -41,7 +41,7 @@ SETTINGS = (("impersonate", "Try again looking like Chrome"), ("render", "Use a 
             ("doi", "Look papers up by DOI"), ("wayback", "Use the Wayback Machine"),
             ("scry_crawl", "Use Scry's copy of the page"), ("retry_failed", "Try failed URLs again"),
             ("ocr", "Read scanned PDFs and DjVu files with OCR"), ("arxiv_fulltext", "Get the full text of arXiv papers"),
-            ("scry_twitter", "Look up tweets in Scry"), ("billed_twitter", "Allow twitterapi.io"),
+            ("scry_twitter", "Look up tweets in Scry"), ("billed_twitter", "Allow GetXAPI"),
             ("scry_arxiv", "Use Scry's copy of arXiv papers when it has one"), ("scry_youtube", "Use Scry's transcripts first"),
             ("review_after", "Check for garbage afterwards"))
 
