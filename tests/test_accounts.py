@@ -667,6 +667,34 @@ def test_a_busy_moment_at_getxapi_does_not_slow_the_rest_of_the_run(store: Store
     assert len(saved(store)) == 300 and len(clock.waits) == 1  # before asking for that one again
 
 
+def test_what_was_answered_is_kept_when_the_run_is_stopped(store: Store, monkeypatch):
+    api = Getxapi({"ada": tweets_of("ada", 10300, 10002)})  # 10001 is gone
+    store.add([route(f"https://x.com/ada/status/{tid}") for tid in range(10001, 10301)])
+    ask = twitter.GetxApi.lookup
+
+    async def stopped_at_the_third(self, ids):
+        if len(api.asked) == 2:
+            raise asyncio.CancelledError
+        return await ask(self, ids)
+
+    monkeypatch.setattr(twitter.GetxApi, "lookup", stopped_at_the_third)
+    with pytest.raises(asyncio.CancelledError):
+        run(store, [], api, monkeypatch)
+    asked = {int(tid) for _, ids in api.asked for tid in ids}
+    assert len(asked) == 200 and saved(store) == asked - {10001}
+    assert store.db.execute("SELECT status, COUNT(*) FROM urls GROUP BY status ORDER BY status").fetchall() \
+        == [("failed", 1), ("ok", 199), ("pending", 100)]
+
+
+def test_the_log_says_what_getxapi_had(store: Store, monkeypatch, caplog):
+    api = Getxapi({"ada": tweets_of("ada", 10003, 10001)})
+    api.silent.add("10003")
+    store.add([route(f"https://x.com/ada/status/{tid}") for tid in range(10001, 10008)])
+    with caplog.at_level(logging.INFO):
+        run(store, [], api, monkeypatch)
+    assert "saved 2 of these 7 tweets from GetXAPI. It can't return 4," in caplog.text and "no answer about 1" in caplog.text
+
+
 # -- the page --------------------------------------------------------------------------------------
 
 def test_what_was_set_and_queued_for_twitterapi_io_goes_to_getxapi(store: Store):

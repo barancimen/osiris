@@ -19,7 +19,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 
 import aiohttp
 
@@ -41,7 +41,7 @@ MAX_WAIT = 60.0  # seconds: the longest wait it can ask for before a retry
 RATE_LIMIT = re.compile(r"(\d+) requests? (?:every|per) (?:(\d+(?:\.\d+)?) )?(second|minute)", re.I)
 RATE_MARGIN = 0.25  # seconds added to that pace, as requests don't all take equally long to get there
 KEY_ENV = "GETXAPI_KEY"
-SLICE = 2000  # waiting tweets looked up and saved at a time, so a stopped run keeps what it has
+SLICE = 2000  # waiting tweets asked of Scry at a time, before GetXAPI is asked for the ones it lacks
 SCRY_DOLLARS = 1.0
 SCRY_BATCH = 80  # tweets asked for at once: Scry refuses a result much over 35 KB of them
 SCRY_NAMES = 300  # accounts' names asked for at once
@@ -385,15 +385,14 @@ async def scry_names(client: ScryClient, author_ids: list[str]) -> dict[str, tup
         f" GROUP BY author_id LIMIT {len(author_ids)}", max_seconds=120)} if author_ids else {}
 
 
-async def _from_getxapi(api: GetxApi, ids: list[str]) -> tuple[dict[str, dict], set[str]]:
-    """(tweets found, ids GetXAPI says it can't return). An id in neither wasn't answered for, and waits."""
-    found: dict[str, dict] = {}
-    gone: set[str] = set()
+async def _from_getxapi(api: GetxApi, ids: list[str]) -> AsyncIterator[tuple[dict[str, dict], set[str]]]:
+    """Each answer as it comes, since it's paid for: (tweets found, ids GetXAPI says it can't return).
+    An id in neither, in any of them, wasn't answered for, and waits."""
     todo = [ids[i : i + BATCH] for i in range(0, len(ids), BATCH)]
     while todo and not api.refused:
         batch = todo.pop(0)
         try:
-            got, missing = await api.lookup(batch)
+            answer = await api.lookup(batch)
         except GETX_ERRORS as e:
             if "invalid id" not in getattr(e, "message", "").lower():
                 if not api.refused:
@@ -401,11 +400,9 @@ async def _from_getxapi(api: GetxApi, ids: list[str]) -> tuple[dict[str, dict], 
             elif len(batch) > 1:  # one id it can't read fails the whole batch, unbilled: find it
                 todo[:0] = [batch[: len(batch) // 2], batch[len(batch) // 2 :]]
             else:
-                gone.update(batch)
+                yield {}, set(batch)
             continue
-        found.update(got)
-        gone |= missing
-    return found, gone
+        yield answer
 
 
 async def run_twitter(store: Store, use_scry: bool = True, accounts: Iterable[str] = (),
@@ -431,6 +428,19 @@ async def run_twitter(store: Store, use_scry: bool = True, accounts: Iterable[st
         await _look_up(store, ids, scry, api)
 
 
+def _keep(store: Store, left: dict[str, None], tweets: dict[str, dict], source: str) -> int:
+    """Save the tweets that are among those left to find, and take them off that list. Returns how many."""
+    ids = [tid for tid in tweets if tid in left]
+    for tid in ids:
+        meta, body = _tweet_markdown(tweets[tid])
+        meta["source"] = f"tweet:{source}"
+        chars = store.write_doc(f"tweet:{tid}", meta, body)
+        store.record(f"tweet:{tid}", "ok", chars=chars, final_url=meta["url"], http_status=200)
+        del left[tid]
+    store.commit()
+    return len(ids)
+
+
 async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api: GetxApi | None) -> None:
     asked = in_scry = waiting = 0
     for start in range(0, len(ids), SLICE):
@@ -438,34 +448,31 @@ async def _look_up(store: Store, ids: list[str], scry: ScryTweets | None, api: G
         if (api is None or api.refused) and (scry is None or scry.spent):
             waiting += len(ids) - start
             break
-        found: dict[str, tuple[dict, str]] = {}
+        left = dict.fromkeys(part)  # the tweets with no answer yet, in order
         unasked = set(part)  # what Scry wasn't asked about, or didn't answer
         if scry:
             try:
-                tweets, left = await _from_scry(scry, part)
-                found = {tid: (t, "scry") for tid, t in tweets.items()}
-                unasked = set(left)
+                tweets, not_asked = await _from_scry(scry, part)
+                unasked = set(not_asked)
                 asked += len(part) - len(unasked)
-                in_scry += len(tweets)
+                in_scry += _keep(store, left, tweets, "scry")
             except ScryError as e:
                 log.error("twitter: Scry lookup failed: %s", e)
                 scry = None  # for the rest of the run
-        missing = [tid for tid in part if tid not in found]
-        gone: set[str] = set()
-        if missing and api and not api.refused:
-            log.info("twitter: looking up %d tweets on GetXAPI, %d in each request", len(missing), BATCH)
-            tweets, gone = await _from_getxapi(api, missing)
-            found.update((tid, (t, "getxapi")) for tid, t in tweets.items())
-        for tid in part:
-            if tid in found:
-                tweet, source = found[tid]
-                meta, body = _tweet_markdown(tweet)
-                meta["source"] = f"tweet:{source}"
-                chars = store.write_doc(f"tweet:{tid}", meta, body)
-                store.record(f"tweet:{tid}", "ok", chars=chars, final_url=meta["url"], http_status=200)
-            elif tid in gone:
-                store.record(f"tweet:{tid}", "failed", "not_found")  # deleted, protected or suspended
-            elif not api and tid not in unasked:
+        if left and api and not api.refused:
+            wanted, had, gone = len(left), 0, 0
+            log.info("twitter: looking up %d tweets on GetXAPI, %d in each request", wanted, BATCH)
+            async for tweets, cannot in _from_getxapi(api, list(left)):
+                had += _keep(store, left, tweets, "getxapi")
+                for tid in cannot & left.keys():
+                    store.record(f"tweet:{tid}", "failed", "not_found")  # deleted, protected or suspended
+                    del left[tid]
+                    gone += 1
+                store.commit()
+            log.info("twitter: saved %d of these %d tweets from GetXAPI. It can't return %d, as they were deleted or their account"
+                     " is protected or suspended%s", had, wanted, gone, f". It gave no answer about {len(left)}" if left else "")
+        for tid in left:
+            if not api and tid not in unasked:
                 store.record(f"tweet:{tid}", "failed", "not_in_scry")
             else:
                 waiting += 1
