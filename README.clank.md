@@ -367,7 +367,7 @@ A document changes only when the API returns at least as much text as it has, so
 
 Run this lane from a home connection, because YouTube blocks most datacenter IPs.
 
-- **Transcripts:** these come from `youtube_transcript_api`, English first and then the video's own language, with human captions ahead of automatic ones. A video with no captions is stored as `thin`, with its title and channel.
+- **Transcripts:** these come from `youtube_transcript_api`, English first and then the video's own language, with human captions ahead of automatic ones. A video with no captions is stored as `thin`, with its title and channel. A `youtubetotranscript.com` link to a transcript counts as a link to the video, so it shares the video's document and isn't fetched if that is already saved.
 - **Playlists and channels:** these are read with `yt-dlp`, up to 2,000 video titles without their transcripts.
 - **Rate limits:** videos go one at a time, a random `--youtube-delay MIN-MAX` (10-16) seconds apart, which is about 240 an hour. YouTube publishes no limit. The figure usually quoted is yt-dlp's, about 300 videos an hour without signing in. The lane has its own worker thread, so a block here can't hold up other documents.
 - **Blocks:** a blocked item stays `pending`. The lane pauses for 30, 60, 120, then 240 minutes (`--youtube-block-wait`), and after 5 blocks in a row (`--youtube-block-limit`) stops until the next run. A block only stops counting towards the next pause after 25 videos in a row go through.

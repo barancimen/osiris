@@ -427,7 +427,8 @@ class Store:
         """Apply the current routing rules to URLs not yet archived: pending ones, and failed or
         thin ones whose lane changed (e.g. Reddit posts that failed in the generic lane before
         the Reddit lane existed), and GitHub links and local files skipped before their lane or
-        format was supported.
+        format was supported. A link that turns out to lead to a document already saved, or deleted on
+        purpose, takes that document's state, as in add().
         Finished documents, imported pages and imported chats are never touched."""
         changed = []
         for url, lane, doc_key, reason, status in self.db.execute(
@@ -447,6 +448,12 @@ class Store:
             "UPDATE urls SET lane = ?, doc_key = ?, doc_id = ?, status = ?, reason = ?, tried = '' WHERE url = ?",
             changed,
         )
+        state = ", ".join(SHARED_STATE)
+        for _, doc_key, *_, url in changed:
+            saved = doc_key and self.db.execute(
+                f"SELECT {state} FROM urls WHERE doc_key = ? AND url != ? AND {SETTLED} LIMIT 1", (doc_key, url)).fetchone()
+            if saved:
+                self.db.execute(f"UPDATE urls SET ({state}) = ({', '.join('?' * len(saved))}) WHERE url = ?", (*saved, url))
         self.db.commit()
         return len(changed)
 

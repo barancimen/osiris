@@ -12,6 +12,8 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, unquote
 FILE_URL = re.compile(r'^file:/', re.I)
 GOOGLE_HOST = re.compile(r'(^|\.)google(\.com?)?\.[a-z]{2,3}$')  # google.com, mail.google.com, google.co.uk, ...
 YOUTUBE_HOST = re.compile(r'(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$')
+# shows the transcript of the YouTube video in its address, and turns automated requests away
+TRANSCRIPT_HOST = re.compile(r'^(www\.)?youtubetotranscript\.com$')
 LOCAL_HOST = re.compile(r'^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])$')
 
 def bare_host(u):
@@ -87,11 +89,15 @@ PRIVATE_PLAYLIST = re.compile(r'^(?:WL|LL|LM|RD.*)$')
 
 def youtube_target(u):
     """('video', id), ('playlist', id) or ('channel', key) for a YouTube URL; None for other pages
-    and other sites. A watch link inside a playlist is that video."""
+    and other sites. A watch link inside a playlist is that video, and so is a youtubetotranscript.com
+    link to its transcript."""
     p = urlsplit(u)
-    if not YOUTUBE_HOST.search((p.hostname or '').lower()):
-        return None
+    host = (p.hostname or '').lower()
     query = dict(parse_qsl(p.query, keep_blank_values=True))
+    if TRANSCRIPT_HOST.match(host) and p.path.rstrip('/') == '/transcript' and VIDEO_ID.match(query.get('v', '')):
+        return ('video', query['v'])
+    if not YOUTUBE_HOST.search(host):
+        return None
     if (p.hostname or '').lower() == 'youtu.be':
         vid = p.path.strip('/').split('/')[0]
         return ('video', vid) if VIDEO_ID.match(vid) else None

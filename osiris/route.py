@@ -188,9 +188,10 @@ def _route(found: str) -> Route:
         return Route(url, "skip", doc_key=chat_key(provider, m.group(1)) if m else None, reason="private_app")
     if bare in GITHUB_HOSTS:
         return _route_github(url, bare, path)
+    if target := youtube_target(url):
+        return Route(url, "youtube", doc_key="youtube:" + ":".join(target))
     if YOUTUBE_HOST.search(host):
-        target = youtube_target(url)
-        return Route(url, "youtube", doc_key="youtube:" + ":".join(target)) if target else Route(url, "skip", reason="youtube_other")
+        return Route(url, "skip", reason="youtube_other")
     if bare in X_HOSTS:
         m = TWEET_PATH_RE.match(path)
         if m:
