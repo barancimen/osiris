@@ -13,6 +13,7 @@ Each URL gets each fallback pass once (manifest column `tried`); --retry-failed 
 from __future__ import annotations
 
 import asyncio
+import errno
 import fnmatch
 import logging
 import random
@@ -58,10 +59,12 @@ HOST_DOWN_AFTER = 3  # connection-level failures in a row, DNS included, before 
 # passes still get to try them
 FORBIDDEN_AFTER = 5
 
-RETRYABLE = {"timeout", "connect", "payload"} | {
+RETRYABLE = {"timeout", "connect", "payload", "dns_timeout"} | {
     f"http_{c}" for c in (429, 500, 502, 503, 504, 520, 521, 522, 523, 524)
 }
 CONNECTION_LEVEL = {"dns", "connect", "ssl", "timeout"}
+# c-ares's codes for a DNS server that couldn't be reached or didn't answer, which says nothing about the site
+DNS_UNANSWERED = {11, 12}  # ARES_ECONNREFUSED, ARES_ETIMEOUT
 # failures a browser TLS fingerprint can plausibly get past (bot walls, fingerprint resets)
 BLOCKED = {"http_403", "http_429", "http_503", "connect", "ssl", "payload", "no_text"}
 # failures no archived copy can fix
@@ -247,11 +250,15 @@ async def aiohttp_get(session: aiohttp.ClientSession, reader: Reader, url: str, 
         return Fetched(error="timeout")
     except aiohttp.TooManyRedirects:
         return Fetched(error="redirects")
-    except aiohttp.ClientConnectorDNSError:
-        return Fetched(error="dns")
+    except aiohttp.ClientConnectorDNSError as e:
+        cause = e.os_error.__cause__  # aiodns's own error, whose first argument is the code
+        return Fetched(error="dns_timeout" if cause and cause.args and cause.args[0] in DNS_UNANSWERED else "dns")
     except aiohttp.ClientSSLError:
         return Fetched(error="ssl")
-    except aiohttp.ClientConnectorError:
+    except aiohttp.ClientConnectorError as e:
+        if e.os_error.errno == errno.ENETUNREACH and session.connector:
+            # perhaps only an IPv6 address came back, so the next try looks the name up again
+            session.connector.clear_dns_cache(e.host, e.port)
         return Fetched(error="connect")
     except (aiohttp.ClientPayloadError, aiohttp.ClientConnectionError):
         return Fetched(error="payload")
@@ -492,7 +499,10 @@ class GenericPass:
                 # counted per host, though a rule may queue several together (scholar.google.*): one
                 # dead host shouldn't take the others' links with it
                 host = host_of(url)
-                self.host_failures[host] = self.host_failures[host] + 1 if reason in CONNECTION_LEVEL else 0
+                if reason != "dns_timeout":
+                    self.host_failures[host] = self.host_failures[host] + 1 if reason in CONNECTION_LEVEL else 0
+                elif self.attempts[url] >= MAX_ATTEMPTS:  # held against the site only once a link is out of tries
+                    self.host_failures[host] += 1
                 if reason is None:
                     self.host_forbidden[host] = 0
                     await self._extract(url, fetched)

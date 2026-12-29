@@ -1143,6 +1143,7 @@ const REASONS = [
   [/^host_down$/, "The site stopped answering, so the rest of its pages weren't tried. Trying again later may work."],
   [/^(timeout|connect|payload|socket_timeout|no_network)$/, "The connection failed or timed out. Trying again later may work."],
   [/^dns$/, "The site's name doesn't resolve, so the domain is probably gone."],
+  [/^dns_timeout$/, "The DNS server, which looks up where a site is, didn't answer in time. This says nothing about the site, so trying again later usually works."],
   [/^ssl$/, "The site's secure connection failed, often because of an expired certificate."],
   [/^redirects$/, "The page redirected too many times, often a login loop. Your browser's cookies may help."],
   [/^no_text$/, "The page loaded but had no readable text, usually because it's a JavaScript app. The headless browser can help."],
@@ -1174,13 +1175,13 @@ const reasonLabel = reason => (reason || "unknown").replace(/^http_(\d+)$/, "HTT
 // reasons fall into the first group that matches
 const REASON_GROUPS = [
   ["Gone, or in no archive", "The page, file or post no longer exists, or the archives that keep copies don't have it.", /^(http_(404|410)|dns|not_found|not_in_scry|unavailable|file_missing)$/],
-  ["Connection or server trouble", "The site was slow, down or overloaded. These often work when tried again later.", /^(http_(429|5\d\d)|host_down|timeout|connect|payload|socket_timeout|no_network|ssl|api_error|youtube_request_failed|list_error)$/],
+  ["Connection or server trouble", "The site was slow, down or overloaded. These often work when tried again later.", /^(http_(429|5\d\d)|host_down|dns_timeout|timeout|connect|payload|socket_timeout|no_network|ssl|api_error|youtube_request_failed|list_error)$/],
   ["Refused, or needs a login", "The site turned osiris away. Cookies, the headless browser or a page saved with SingleFile can often get these.", /^(http_\d+|challenge|redirects|bot_check)$/],
   ["Left out for its size", "The file is larger than the limit you set under Advanced.", /^over_size_limit$/],
   ["Nothing readable came out", "It was fetched, but no text could be taken from it.", /^(no_text|non_text:.*|pdf_error.*|not_a_pdf.*|djvu_error|drm_protected|no_transcript|too_large|extract_crashed|extract_timeout|huge_tree|ocr_timeout|file_unreadable|[A-Z]\w+)$/],
   ["Something else", "Anything that doesn't fit the other groups.", /^/],
 ];
-const REASON_NAMES = {over_size_limit: "Over the size limit", bot_check: "YouTube's bot check", dns: "Domain name not found", ssl: "Secure connection failed", not_in_scry: "Not in Scry", host_down: "Site stopped answering", timeout: "Timed out", connect: "Couldn't connect", payload: "Download broke off", redirects: "Too many redirects"};
+const REASON_NAMES = {over_size_limit: "Over the size limit", bot_check: "YouTube's bot check", dns: "Domain name not found", dns_timeout: "DNS server didn't answer", ssl: "Secure connection failed", not_in_scry: "Not in Scry", host_down: "Site stopped answering", timeout: "Timed out", connect: "Couldn't connect", payload: "Download broke off", redirects: "Too many redirects"};
 const reasonName = reason => {
   const label = reasonLabel(reason).replace(/^pdf error:?/, "PDF error: ");
   return REASON_NAMES[reason] ?? label[0].toUpperCase() + label.slice(1);
