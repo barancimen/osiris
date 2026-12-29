@@ -212,7 +212,7 @@ Nothing in osiris deletes, moves or changes your local files, tab backups, saved
 | `osiris stats` | Counts by lane and status. `--failed` and `--thin` add the top hosts |
 | `osiris export` | Writes `data/corpus.jsonl`, leaving out documents marked Bad or Can't fix, or waiting under Choose version |
 
-`osiris --verbose COMMAND …` also prints every web request, Scry query, outcome, retry and error, the lines of the page's detailed log. `--verbose` goes before the command.
+`osiris --verbose COMMAND …` also prints every web request, Scry query, outcome, retry and error, the lines of the page's detailed log. `--verbose` goes before the command. Keys, tokens and signatures in addresses are left out of every log line.
 
 Common `osiris run` options:
 

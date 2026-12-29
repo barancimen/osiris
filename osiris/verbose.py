@@ -20,14 +20,25 @@ from urllib.parse import urlsplit
 ENV = "OSIRIS_VERBOSE"
 FORMAT, DATEFMT = "%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"
 DETAIL = re.compile(r"\d\d:\d\d:\d\d DEBUG ")  # how a detailed line starts
-# the values of query parameters with names like these are never logged
-SECRET = re.compile(r"([?&][^=&#]*(?:key|token|secret|password|passwd|sig|auth|session)[^=&#]*=)[^&#]*", re.I)
+# the values of query parameters with names like these are never logged, also in an address inside another one's
+# query, where ?, & and = are written %3F, %26 and %3D
+SECRET = re.compile(r"""((?:[?&]|%3F|%26)(?:(?!%3F|%26|%3D)[^=?&#\s"'<>])*?
+                        (?:key|token|secret|password|passwd|sig|auth|session|credential|redeem)
+                        (?:(?!%3F|%26|%3D)[^=?&#\s"'<>])*(?:=|%3D))
+                        (?:(?!%26)[^&#\s"'<>])+""", re.I | re.X)
 URL_CHARS = 300
 
 http = logging.getLogger("osiris.http")
 
 
-class Formatter(logging.Formatter):
+class SafeFormatter(logging.Formatter):
+    """Hides keys in the addresses of every line, whichever part of osiris logs it."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return hide_secrets(super().format(record))
+
+
+class Formatter(SafeFormatter):
     """Every line of a debug record starts like its first, so it can be told apart line by line, and an
     error logged without its traceback while it's being handled gets the traceback as debug lines."""
 
@@ -35,7 +46,7 @@ class Formatter(logging.Formatter):
         text = super().format(record)
         extra = ""
         if record.levelno >= logging.WARNING and not record.exc_info and sys.exc_info()[0] is not None:
-            extra = "".join(traceback.format_exception(*sys.exc_info())).rstrip()
+            extra = hide_secrets("".join(traceback.format_exception(*sys.exc_info())).rstrip())
         stamp = self.formatTime(record, self.datefmt)
         if record.levelno < logging.INFO:
             first, *rest = text.splitlines() or [""]
@@ -48,17 +59,22 @@ class Formatter(logging.Formatter):
 def setup(verbose: bool) -> None:
     """Logging for a command: osiris's info and above on stderr, with its debug lines too when verbose."""
     logging.basicConfig(level=logging.INFO, format=FORMAT, datefmt=DATEFMT, stream=sys.stderr)
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter((Formatter if verbose else SafeFormatter)(FORMAT, DATEFMT))
     if not verbose:
         return
-    for handler in logging.getLogger().handlers:
-        handler.setFormatter(Formatter(FORMAT, DATEFMT))
     logging.getLogger("osiris").setLevel(logging.DEBUG)
     hook_requests()
 
 
+def hide_secrets(text: str) -> str:
+    """The text without the values of query parameters that look like keys."""
+    return SECRET.sub(r"\1…", text)
+
+
 def safe_url(url) -> str:
     """The address without the values of query parameters that look like keys, and not too long."""
-    url = SECRET.sub(r"\1…", str(url))
+    url = hide_secrets(str(url))
     return url if len(url) <= URL_CHARS else url[:URL_CHARS] + "…"
 
 
