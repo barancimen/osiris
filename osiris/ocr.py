@@ -103,10 +103,13 @@ def read_page(path: str, index: int, lang: str, orient: bool = False) -> dict:
         text = _page_text(image, lang, orient)
     except subprocess.TimeoutExpired:
         text = ""  # one bad page shouldn't cost the rest of the book
+    except SystemExit:
+        os._exit(1)  # the pool would catch it and keep the worker, while waiting for it to end
     except Exception as e:
         return {"error": f"ocr_error:{type(e).__name__}:{str(e)[:80]}", "seconds": time.monotonic() - started}
     finally:
         signal.alarm(0)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         if pdf is not None:
             pdf.close()
     return {"page": text, "seconds": time.monotonic() - started}

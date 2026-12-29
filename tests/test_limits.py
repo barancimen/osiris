@@ -1,7 +1,11 @@
 """Long documents are read to the end, and one bad page or file costs only itself."""
 
 import asyncio
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from osiris import extract, ocr
 from osiris.route import doc_id, route
@@ -119,3 +123,51 @@ def test_running_out_of_memory_fails_only_that_file():
     def too_big(*_):
         raise MemoryError
     assert extract._cleaned(too_big) == {"text": "", "error": "too_large"}
+
+
+WORKER_DIES = """
+import asyncio, os, signal, sys, time
+import uvloop
+from osiris import extract, ocr
+from osiris.__main__ import stop_on_signals
+
+def read(seconds):
+    time.sleep(seconds)
+    return {"text": "read"}
+
+def die():
+    time.sleep(0.3)
+    os._exit(127)  # as glibc does when the memory cap leaves no room for a thread's data
+
+def slow_page(*_):
+    while True:
+        time.sleep(0.05)
+
+async def main():
+    pool = extract.WorkerPool(3, 1536)
+    stop_on_signals()  # before the workers start, as in a run
+    if sys.argv[1] == "ocr":
+        ocr.djvu.is_djvu, ocr.djvu.render_page = lambda path: True, slow_page
+        page = asyncio.create_task(pool.run(ocr.read_page, "x.djvu", 0, "eng"))
+        await asyncio.sleep(0.1)
+        died = await pool.run(die)
+        assert died["error"] == "extract_crashed", died
+        page.cancel()
+        print("carried on", flush=True)
+        os.killpg(0, signal.SIGKILL)  # the page is being read again and never ends
+    died, *others = await asyncio.gather(pool.run(die), *(pool.run(read, 0.2) for _ in range(9)))
+    assert died["error"] == "extract_crashed", died
+    assert all(res["text"] == "read" for res in others), others
+    pool.shutdown()
+    print("carried on", flush=True)
+
+uvloop.run(main())
+"""
+
+
+@pytest.mark.parametrize("others", ["extract", "ocr"])
+def test_a_run_carries_on_after_a_worker_dies(others: str):
+    # a process of its own, because the failure this guards against is a hang
+    done = subprocess.run([sys.executable, "-c", WORKER_DIES, others], capture_output=True, text=True, timeout=30,
+                          cwd=Path(__file__).parent.parent, start_new_session=True)
+    assert "carried on" in done.stdout, done.stderr

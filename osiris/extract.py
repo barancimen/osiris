@@ -47,6 +47,10 @@ def init_worker(mem_mb: int = 0, constants: dict | None = None) -> None:
     tuning.set_constants(constants or {})  # what this run was told to use
     # the parent handles Ctrl-C and shuts the pool down
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # a forked worker starts with the parent's way of stopping on SIGTERM, which does nothing here. The pool
+    # ends its workers with SIGTERM when one has died and waits for them, so ignoring it hangs the whole run
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.set_wakeup_fd(-1)  # also the parent's: signals sent to a worker would be reported to it
     if mem_mb:
         # a pathological document then fails with MemoryError instead of swapping the machine
         cap = mem_mb * 2**20
