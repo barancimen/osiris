@@ -89,15 +89,30 @@ def _trafilatura(data: bytes, url: str, fast: bool):
     )
 
 
+END_OF_PAGE = re.compile(rb"</html\s*>", re.I)
+BAD_TAG_NAME = re.compile(rb"""<(/?[a-z][a-z0-9:-]*)[<&"'][^\s/>]*""", re.I)
+
+
+def repair_html(data: bytes) -> bytes:
+    """The page without two mistakes that browsers put up with and that lose all of its text here: an
+    </html> before the end, where the parser stops, and a tag name such as "cite<", from <cite<>, which
+    makes trafilatura give up."""
+    return BAD_TAG_NAME.sub(rb"<\1 ", END_OF_PAGE.sub(b"", data))
+
+
 def html_to_doc(data: bytes, url: str) -> dict:
-    """Main-content markdown + metadata. Falls back to slower extractors only for thin pages."""
+    """Main-content markdown + metadata. Repairs the page and falls back to slower extractors only for thin pages."""
     signal.alarm(TASK_TIMEOUT)
     try:
         doc = _trafilatura(data, url, fast=True)
-        if doc is None or len(doc.text or "") < MIN_CHARS:
-            slow = _trafilatura(data, url, fast=False)
-            if slow is not None and len(slow.text or "") > len((doc and doc.text) or ""):
-                doc = slow
+        for fast in (True, False):
+            if doc is not None and len(doc.text or "") >= MIN_CHARS:
+                break
+            if fast:
+                data = repair_html(data)
+            again = _trafilatura(data, url, fast=fast)
+            if again is not None and len(again.text or "") > len((doc and doc.text) or ""):
+                doc = again
     except ExtractionTimeout:
         return {"text": "", "error": "extract_timeout"}
     except Exception as e:  # malformed HTML can raise from deep inside lxml
