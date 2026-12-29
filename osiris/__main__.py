@@ -335,6 +335,8 @@ def cmd_import(args: argparse.Namespace) -> None:
     if missing := [p for p in paths if not p.exists()]:
         sys.exit(f"not found: {', '.join(map(str, missing))}")
 
+    tuning.apply_file_limit(args)
+
     async def main() -> None:
         stop_on_signals()
         pool = extract.WorkerPool(args.workers, args.worker_mem_mb)
@@ -421,6 +423,7 @@ def cmd_ocr(args: argparse.Namespace) -> None:
 
     if problem := ocr_unavailable(args.lang):
         sys.exit(problem)
+    tuning.apply_file_limit(args)
 
     async def main() -> None:
         stop_on_signals()
@@ -804,6 +807,7 @@ def main() -> None:
     imp.add_argument("--out", default=DEFAULT_OUT, help=f"output directory (default: {DEFAULT_OUT})")
     imp.add_argument("--workers", type=int, default=os.cpu_count() or 1, help="extraction processes (default: CPUs)")
     imp.add_argument("--worker-mem-mb", type=int, default=1536, help="memory cap per extraction process (0 = none)")
+    tuning.add_file_limit(imp)
     imp.set_defaults(func=cmd_import)
 
     tweets = sub.add_parser("import-tweets", help="store tweets from SQLite databases, Community Archive "
@@ -838,6 +842,7 @@ def main() -> None:
     ocr.add_argument("--worker-mem-mb", type=int, default=1536, help="memory cap per OCR process (0 = none)")
     ocr.add_argument("--retry", action="store_true", help="also try PDFs OCR has already tried, e.g. in a new language")
     ocr.add_argument("--limit", type=int, help="stop after this many PDFs")
+    tuning.add_file_limit(ocr)
     ocr.set_defaults(func=cmd_ocr)
 
     ui = sub.add_parser("ui", help="open the web interface")

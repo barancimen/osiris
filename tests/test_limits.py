@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from osiris import extract, ocr
+from osiris import extract, generic, localfile, ocr, ui
 from osiris.route import doc_id, route
 from osiris.store import Store
 
@@ -171,3 +171,57 @@ def test_a_run_carries_on_after_a_worker_dies(others: str):
     done = subprocess.run([sys.executable, "-c", WORKER_DIES, others], capture_output=True, text=True, timeout=30,
                           cwd=Path(__file__).parent.parent, start_new_session=True)
     assert "carried on" in done.stdout, done.stderr
+
+
+@pytest.mark.parametrize("kind", ["application/pdf", "text/html"])
+@pytest.mark.parametrize("says_its_size", [True, False])
+def test_a_web_file_over_the_limit_is_dropped(tmp_path: Path, monkeypatch, kind: str, says_its_size: bool):
+    monkeypatch.setattr(extract, "MAX_FILE_MB", 0.01)
+    sent = []
+
+    async def chunks():
+        for _ in range(100):
+            sent.append(1)
+            yield b"%PDF" + b"x" * 996
+
+    async def main():
+        slots = asyncio.Semaphore(1)
+        headers = {"Content-Type": kind} | ({"Content-Length": "100000"} if says_its_size else {})
+        f = await generic.Reader(tmp_path, slots).read(200, "https://a.example/f", headers, chunks())
+        return f, slots.locked()
+
+    f, held = asyncio.run(main())
+    assert (f.error, f.kind, f.body, f.pdf_path) == ("over_size_limit", None, None, None)
+    assert len(sent) == (0 if says_its_size else 11)
+    assert not held and not list(tmp_path.iterdir())
+
+
+def test_a_local_file_over_the_limit_is_skipped_until_the_limit_is_raised(tmp_path: Path, monkeypatch):
+    big = tmp_path / "big.txt"
+    big.write_text("A sentence of a long book. " * 1000)
+    store = Store(tmp_path / "data")
+    r = route(big.as_uri())
+    store.add([r])
+    row = lambda: store.db.execute("SELECT status, reason FROM urls").fetchone()
+    monkeypatch.setattr(extract, "MAX_FILE_MB", 0.01)
+    asyncio.run(localfile.run_localfile(store, InProcessPool(1, 0), 1))
+    assert tuple(row()) == ("failed", "over_size_limit")
+    monkeypatch.setattr(extract, "MAX_FILE_MB", 0)
+    store.record(r.doc_key, "pending", None)
+    asyncio.run(localfile.run_localfile(store, InProcessPool(1, 0), 1))
+    assert row()[0] == "ok"
+
+
+def test_ocr_leaves_a_scan_over_the_limit_for_later(tmp_path: Path, monkeypatch, capsys):
+    store, key = scanned_book(tmp_path, 3)
+    monkeypatch.setattr(ocr, "can_orient", lambda: False)
+    monkeypatch.setattr(extract, "WorkerPool", InProcessPool)
+    monkeypatch.setattr(extract, "MAX_FILE_MB", 0.0001)
+    asyncio.run(ocr.run_ocr(store, "eng", 1, 0))
+    assert "over_size_limit" in capsys.readouterr().out and not store.has_tried(key, ocr.TRIED)
+
+
+def test_the_page_passes_the_size_limit_on():
+    args = lambda value: ui._run_args({**ui.DEFAULT_CONFIG["options"], "max_file_mb": value}, Path("urls.txt"))
+    assert ui.DEFAULT_CONFIG["options"]["max_file_mb"] == 50 and "--max-file-mb" not in args(50)
+    assert args(200)[args(200).index("--max-file-mb") + 1] == "200" and args(0)[args(0).index("--max-file-mb") + 1] == "0"

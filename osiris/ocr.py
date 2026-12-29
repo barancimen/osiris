@@ -183,6 +183,8 @@ async def _download(session: aiohttp.ClientSession, url: str, path: Path) -> str
         async with session.get(url) as resp:
             if resp.status != 200:
                 return f"http_{resp.status}"
+            if extract.over_limit(resp.headers.get("Content-Length")):
+                return extract.OVER_LIMIT
             first = True
             with open(path, "wb") as f:
                 async for chunk in resp.content.iter_chunked(2**16):
@@ -190,6 +192,8 @@ async def _download(session: aiohttp.ClientSession, url: str, path: Path) -> str
                         return "not_a_pdf"
                     first = False
                     f.write(chunk)
+                    if extract.over_limit(f.tell()):
+                        return extract.OVER_LIMIT
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
         return f"network:{type(e).__name__}"
     return None
@@ -272,6 +276,9 @@ async def run_ocr(store: Store, lang: str, workers: int, mem_mb: int, retry: boo
                 if path is None:
                     outcome["file_missing"] = outcome.get("file_missing", 0) + 1
                     return  # not tried: it may just be on another machine
+                if extract.over_limit(path.stat().st_size):
+                    outcome[extract.OVER_LIMIT] = outcome.get(extract.OVER_LIMIT, 0) + 1
+                    return  # not tried: the limit may be raised
                 if djvu.is_djvu(path) and djvu.missing():
                     outcome[djvu.MISSING] = outcome.get(djvu.MISSING, 0) + 1
                     return  # not tried either: it can be once DjVuLibre is installed
@@ -281,7 +288,7 @@ async def run_ocr(store: Store, lang: str, workers: int, mem_mb: int, retry: boo
                 if problem:
                     temp.unlink(missing_ok=True)
                     outcome[problem] = outcome.get(problem, 0) + 1
-                    if not problem.startswith("network"):
+                    if not problem.startswith("network") and problem != extract.OVER_LIMIT:
                         store.mark_tried(doc_key, TRIED)
                     return
             try:

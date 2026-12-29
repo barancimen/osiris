@@ -14,6 +14,7 @@ import asyncio
 import logging
 import time
 
+from . import extract
 from .cookies import BrowserCookie, for_playwright
 from .generic import Fetched
 from .verbose import http, safe_url
@@ -110,12 +111,14 @@ class RenderClient:
                 cleared = await self._settle(page)
                 if not cleared:
                     return Fetched(status=status, final_url=page.url, error="challenge")
-                html = await page.content()
+                html = (await page.content()).encode("utf-8")
+                if extract.over_limit(len(html)):
+                    return Fetched(status=status, final_url=page.url, error=extract.OVER_LIMIT)
                 # a challenge answers 403/503 first and then reloads into the real page
                 if status >= 400 and status not in (403, 429, 503):
                     return Fetched(status=status, final_url=page.url, error=f"http_{status}")
                 return Fetched(status=200 if status >= 400 else status, final_url=page.url, content_type="text/html",
-                               kind="html", body=html.encode("utf-8"), via="render")
+                               kind="html", body=html, via="render")
             except PlaywrightTimeout:
                 return Fetched(error="timeout")
             except PlaywrightError as e:

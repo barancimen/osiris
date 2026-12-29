@@ -354,6 +354,7 @@ const HELP = {
   thin_under: "A document with fewer characters than this is marked Thin, and the fallbacks try to find a better copy.",
   concurrency: "How many downloads can run at the same time, across all sites.",
   per_host: "How many downloads can run at the same time on any one site. Higher is faster, and more likely to get you blocked.",
+  max_file_mb: "Files larger than this are left out, whether they're on this computer or on the web. They're listed as Failed with the reason Over the size limit. After raising the limit, tick Try failed URLs again to get them. Tweet files, AI chats and tab backups are always read, whatever their size. 0 means no limit.",
   "item-osiris": "Open this document in osiris. Middle click opens it in a new tab.",
   "item-original": "Open the original in a new tab: the web page, or the file on this computer.",
   worker_mem_mb: "How much memory one document may use while being read. Past it, that document fails instead of slowing your computer down. 0 means no limit.",
@@ -759,7 +760,7 @@ function renderOptions() {
           number("scry_crawl_dollars", "Spend at most this on Scry's page copies, per run", "$"))),
       group("Speed",
         numbers(number("concurrency", "Downloads at once, overall"), number("per_host", "Downloads at once, per site"), number("pdf_at_once", "PDFs at once"),
-          number("workers", "Documents read at once"), number("worker_mem_mb", "Memory limit for each one", "MB")),
+          number("workers", "Documents read at once"), number("worker_mem_mb", "Memory limit for each one", "MB"), number("max_file_mb", "Skip files larger than", "MB")),
         limits),
       group("Time limits: give up on…",
         numbers(number("page_timeout", "Downloading a page or PDF", "sec"), number("stall_timeout", "A download that goes silent", "sec"),
@@ -1149,6 +1150,7 @@ const REASONS = [
   [/^not_in_scry$/, "Scry's archive doesn't have this tweet, and GetXAPI wasn't used for it."],
   [/^not_found$/, "The source says it doesn't exist, or it was deleted."],
   [/^too_large$/, "It was too big to read: either it didn't fit in memory, or an older version of osiris turned it down for its size. Trying again may work."],
+  [/^over_size_limit$/, "The file is over the size limit set under Advanced, so it was left out. To get it, raise the limit and run with Try failed URLs again ticked."],
   [/^non_text:/, "It isn't a page or a document but an image, video or other file, so it wasn't downloaded."],
   [/^(pdf_error|not_a_pdf)/, "The PDF couldn't be read."],
   [/^djvulibre_missing$/, "Reading DjVu files needs DjVuLibre. On Debian or Ubuntu, install it with apt install djvulibre-bin, then run with Try failed URLs again ticked."],
@@ -1174,10 +1176,11 @@ const REASON_GROUPS = [
   ["Gone, or in no archive", "The page, file or post no longer exists, or the archives that keep copies don't have it.", /^(http_(404|410)|dns|not_found|not_in_scry|unavailable|file_missing)$/],
   ["Connection or server trouble", "The site was slow, down or overloaded. These often work when tried again later.", /^(http_(429|5\d\d)|host_down|timeout|connect|payload|socket_timeout|no_network|ssl|api_error|youtube_request_failed|list_error)$/],
   ["Refused, or needs a login", "The site turned osiris away. Cookies, the headless browser or a page saved with SingleFile can often get these.", /^(http_\d+|challenge|redirects|bot_check)$/],
+  ["Left out for its size", "The file is larger than the limit you set under Advanced.", /^over_size_limit$/],
   ["Nothing readable came out", "It was fetched, but no text could be taken from it.", /^(no_text|non_text:.*|pdf_error.*|not_a_pdf.*|djvu_error|drm_protected|no_transcript|too_large|extract_crashed|extract_timeout|huge_tree|ocr_timeout|file_unreadable|[A-Z]\w+)$/],
   ["Something else", "Anything that doesn't fit the other groups.", /^/],
 ];
-const REASON_NAMES = {bot_check: "YouTube's bot check", dns: "Domain name not found", ssl: "Secure connection failed", not_in_scry: "Not in Scry", host_down: "Site stopped answering", timeout: "Timed out", connect: "Couldn't connect", payload: "Download broke off", redirects: "Too many redirects"};
+const REASON_NAMES = {over_size_limit: "Over the size limit", bot_check: "YouTube's bot check", dns: "Domain name not found", ssl: "Secure connection failed", not_in_scry: "Not in Scry", host_down: "Site stopped answering", timeout: "Timed out", connect: "Couldn't connect", payload: "Download broke off", redirects: "Too many redirects"};
 const reasonName = reason => {
   const label = reasonLabel(reason).replace(/^pdf error:?/, "PDF error: ");
   return REASON_NAMES[reason] ?? label[0].toUpperCase() + label.slice(1);

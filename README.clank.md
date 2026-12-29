@@ -232,6 +232,7 @@ Common `osiris run` options:
 | `--render` | Add the headless browser pass |
 | `--no-impersonate`, `--no-doi`, `--no-wayback` | Skip a fallback pass |
 | `--workers N`, `--worker-mem-mb N` | Extraction and OCR processes, and the memory cap for each |
+| `--max-file-mb N` | Skip files larger than N MB (50), on this computer or the web. 0 means no limit. `osiris import` and `osiris ocr` take it too |
 | `--scry-youtube`, `--scry-youtube-max-dollars N` | Take a video's transcript from Scry when it has one, so that video never touches YouTube. Sends your video IDs to Scry. A run stops taking them after spending N dollars (1), and the rest come from YouTube |
 | `--no-scry-tweets`, `--scry-tweets-max-dollars N` | Don't look tweets up in Scry, so that they come from GetXAPI if keyed and otherwise stay pending. Or stop asking Scry for tweets once a run has spent N dollars on them (1), and leave the rest for the next run |
 | `--twitter-accounts PATH`, `--getxapi-max-dollars N` | Also save every tweet of the accounts in a list, and stop taking them from GetXAPI once a run has spent about N dollars (5). See [Every tweet of an account](#every-tweet-of-an-account). Repeatable |
@@ -417,7 +418,7 @@ These run after the first pass in every run that includes web pages, in the orde
 | `impersonate` | **Try again looking like Chrome**, on by default | `http_403`, `http_429`, `http_503`, `connect`, `ssl`, `payload`, `no_text` | Downloads again with curl_cffi and Chrome's TLS fingerprint, with your cookies |
 | `render` | **Use a headless browser for blocked pages** (`--render`), off by default. Needs Playwright and its Chromium | The same as `impersonate`, but never links ending in `.pdf` or Google and Scholar links, since Google answered the browser with its block page four times in five | Opens the page in headless Chromium with your cookies, user agent and Chrome profile copy, and waits up to **Wait for a bot check to clear** (`--challenge-wait`, 15) seconds for a bot-check page to clear. It needs a few hundred MB of RAM per page, so it opens 2 at a time |
 | `doi` | **Look papers up by DOI**, on by default | Any, for links whose address holds a DOI, a nature.com article ID or a JSTOR ID, which covers dead sci-hub mirrors and publisher `/doi/` pages | Saves the paper's title, authors and abstract from Scry's OpenAlex copy, then the OpenAlex API. That's `ok` with an abstract, and `thin` with reason `no_abstract` without one. It never gets the full text. Papers that OpenAlex gave no answer about are looked up again in the next run |
-| `wayback` | **Use the Wayback Machine**, on by default | Any except `non_text:…`, `too_large`, `bad_url` and `bug:…` | Saves the newest capture that answered 200, 4 requests at a time, a second apart |
+| `wayback` | **Use the Wayback Machine**, on by default | Any except `non_text:…`, `too_large`, `over_size_limit`, `bad_url` and `bug:…` | Saves the newest capture that answered 200, 4 requests at a time, a second apart |
 | `crawl` | **Use Scry's copy of the page** (`--scry-crawl`), off by default. Needs a Scry key | The same as `wayback` | Saves the text Scry's web crawler last read from the page, under any of its http/https and www spellings, 50 pages per query. It sends those pages' addresses to Scry and stops once the run has spent `--scry-crawl-max-dollars` (1) on it, and the pages it didn't reach wait for the next run. In one test, three pages found cost $0.006 |
 
 - A pass is recorded in the manifest's `tried` column once it has dealt with a link, and doesn't take it again. So a pass you turn on later, such as the headless browser, works through the old failures it takes in the next run, with nothing else to do.
@@ -526,6 +527,7 @@ A document the DOI pass saved is `ok` but holds only the abstract, not the paper
 | `blocked` | The Wayback Machine's copy, chosen for **Fetch again**, was only Google's block page | `doi`, `wayback`, `crawl` | Nothing |
 | `non_text:<type>` | An image, video, archive or other file that isn't text, so it wasn't downloaded | `doi` | Nothing |
 | `too_large` | Too big to read in memory, or turned down for its size by an older version | `doi` | **Try failed URLs again**, with a higher **Memory limit for each one** if needed |
+| `over_size_limit` | Larger than **Skip files larger than** (50 MB unless you change it), on this computer or the web | `doi` | A higher limit, then **Try failed URLs again** |
 | `pdf_error:<error>`, `extract_error:<error>` | The PDF or page couldn't be parsed | `doi`, `wayback`, `crawl` | **OCR it** for a PDF |
 | `extract_crashed`, `extract_timeout` | Reading it crashed or ran past **Getting the text out of a page or PDF**, usually a huge or broken file | `doi`, `wayback`, `crawl` | A longer time limit, or more worker memory |
 | `bad_url` | The address isn't valid | None | Nothing |
@@ -573,7 +575,9 @@ Skipped links are left alone on purpose and are never fetched. None needs doing 
 
 Every page of a PDF is read, however long it is. The time allowed grows with the page count.
 
-Files of any size are accepted. What's left to stop a runaway file is each worker's memory cap (`--worker-mem-mb`), which fails that one file as `too_large`, and the time limits on downloading and reading it.
+Files larger than 50 MB are skipped, whether they are on this computer or the web, and listed as failed with the reason `over_size_limit`. This covers PDFs, books, web pages, saved pages and OCR. A web file that states its size isn't downloaded, and one that doesn't is dropped once it passes the limit. An arXiv paper whose PDF is too large keeps its abstract. Text you already have is kept. Change the limit with **Skip files larger than** under Advanced or with `--max-file-mb`, where 0 means no limit, then use **Try failed URLs again** to get the files it had left out. Tweet files, AI chats and tab backups are read whatever their size.
+
+Each worker's memory cap (`--worker-mem-mb`) and the time limits on downloading and reading stop other runaway files.
 
 ### OCR
 

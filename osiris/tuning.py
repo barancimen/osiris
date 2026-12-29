@@ -33,7 +33,10 @@ class Knob:
         return getattr(importlib.import_module(f"osiris.{self.module}"), self.constant)
 
 
+FILE_LIMIT = Knob("--max-file-mb", "extract", "MAX_FILE_MB", float, 0,
+                  "skip files larger than this many MB, on this computer or the web; 0 means no limit")
 KNOBS = (
+    FILE_LIMIT,
     # when something fails
     Knob("--tries", "generic", "MAX_ATTEMPTS", int, 1, "tries per web page before it counts as failed"),
     Knob("--max-retry-wait", "generic", "MAX_COOLDOWN", float, 0, "longest wait, in seconds, before trying a page again"),
@@ -64,9 +67,18 @@ KNOBS = (
 _chosen: dict[str, float] = {}
 
 
+def _add(parser: argparse.ArgumentParser, knob: Knob) -> None:
+    parser.add_argument(knob.flag, type=knob.kind, metavar="N", help=f"{knob.text} (default {knob.default:g})")
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     for knob in KNOBS:
-        parser.add_argument(knob.flag, type=knob.kind, metavar="N", help=f"{knob.text} (default {knob.default:g})")
+        _add(parser, knob)
+
+
+def add_file_limit(parser: argparse.ArgumentParser) -> None:
+    """The size limit alone, for the other commands that read files."""
+    _add(parser, FILE_LIMIT)
 
 
 def set_constants(values: dict[str, float]) -> None:
@@ -77,9 +89,13 @@ def set_constants(values: dict[str, float]) -> None:
             _chosen[knob.flag] = values[knob.flag]
 
 
-def apply_arguments(args: argparse.Namespace) -> None:
-    given = {knob.flag: getattr(args, knob.option) for knob in KNOBS if getattr(args, knob.option) is not None}
-    for knob in KNOBS:
+def apply_file_limit(args: argparse.Namespace) -> None:
+    apply_arguments(args, (FILE_LIMIT,))
+
+
+def apply_arguments(args: argparse.Namespace, knobs: tuple[Knob, ...] = KNOBS) -> None:
+    given = {knob.flag: getattr(args, knob.option) for knob in knobs if getattr(args, knob.option) is not None}
+    for knob in knobs:
         if knob.flag in given and given[knob.flag] < knob.minimum:
             raise SystemExit(f"{knob.flag} should be at least {knob.minimum:g}")
     set_constants(given)

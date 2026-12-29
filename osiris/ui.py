@@ -27,7 +27,7 @@ from urllib.parse import quote, urlsplit
 
 from aiohttp import web
 
-from . import (accounts, chats, cleanup, cookies, fixes, llm_summary, review, search, singlefile, substack, tuning, tweetdb, twitter,
+from . import (accounts, chats, cleanup, cookies, extract, fixes, llm_summary, review, search, singlefile, substack, tuning, tweetdb, twitter,
                verbose)
 from .github import load_token
 from .localfile import candidate_paths
@@ -1081,6 +1081,7 @@ async def start_archive(request: web.Request) -> web.Response:
     read_files = out / "ui_inputs.txt"  # the tab backups behind this URL list
     folders_file = out / "ui_bookmark_folders.jsonl"  # and the folders their bookmarks are in
     run_args = _run_args(options, url_file)
+    max_file_mb = _number(options, "max_file_mb", float, 0, extract.MAX_FILE_MB)
     # lists of accounts in the tweet folders: the run takes all their tweets (not in _run_args: fixes never do)
     tweet_folders = [Path(p).expanduser() for p in config["tweets"]]
     account_args = [arg for folder in tweet_folders for arg in ("--twitter-accounts", str(folder))]
@@ -1124,7 +1125,7 @@ async def start_archive(request: web.Request) -> web.Response:
             j.log(f"--- Listed {listed:,} local files" + (f" and {pages:,} web pages" if pages else ""))
             if pages:  # filed by the address SingleFile recorded, if there's one, so they meet the same page from the web
                 folders = [str(p) for p in (Path(f).expanduser() for f in config["local"]) if p.is_dir()]
-                await j.run("Importing saved web pages", j.osiris("import", *folders))
+                await j.run("Importing saved web pages", j.osiris("import", "--max-file-mb", f"{max_file_mb:g}", *folders))
         if config["tweets"] and local_on:  # before archiving, so tweets they hold aren't looked up
             await j.run("Importing tweet files", j.osiris("import-tweets", *map(str, tweet_folders)))
         if config["chats"] and local_on:

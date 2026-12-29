@@ -280,6 +280,9 @@ async def run_import(store: Store, paths: list[Path], pool: extract.WorkerPool, 
             return
         async with slots:
             try:
+                if extract.over_limit(path.stat().st_size):
+                    outcomes[f"skipped, larger than {extract.MAX_FILE_MB:g} MB"] += 1  # a later run looks again
+                    return
                 sha = await asyncio.to_thread(file_sha1, path)
             except OSError as e:
                 failures.append((path, f"read_error:{type(e).__name__}"))

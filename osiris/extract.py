@@ -42,6 +42,18 @@ def _on_alarm(signum, frame):
     raise ExtractionTimeout()
 
 
+MAX_FILE_MB = 50.0  # a larger file is skipped, on this computer or the web; 0 = no limit
+OVER_LIMIT = "over_size_limit"
+
+
+def over_limit(size: int | str | None) -> bool:
+    """Whether a file of this many bytes is one to skip. Also takes a Content-Length header, which may be missing."""
+    try:
+        return bool(MAX_FILE_MB) and int(size or 0) > MAX_FILE_MB * 1e6
+    except ValueError:
+        return False
+
+
 def init_worker(mem_mb: int = 0, constants: dict | None = None) -> None:
     safety.install_from_env()
     tuning.set_constants(constants or {})  # what this run was told to use

@@ -83,6 +83,9 @@ async def run_localfile(store: Store, pool: extract.WorkerPool, workers: int,
         if not os.access(path, os.R_OK):
             fail("file_unreadable")
             return
+        if extract.over_limit(path.stat().st_size):
+            fail(extract.OVER_LIMIT)
+            return
         ext = path.suffix.lower().lstrip(".")
         kind, worker = READERS[ext]
         async with slots:

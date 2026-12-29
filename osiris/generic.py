@@ -65,7 +65,7 @@ CONNECTION_LEVEL = {"dns", "connect", "ssl", "timeout"}
 # failures a browser TLS fingerprint can plausibly get past (bot walls, fingerprint resets)
 BLOCKED = {"http_403", "http_429", "http_503", "connect", "ssl", "payload", "no_text"}
 # failures no archived copy can fix
-NOT_FOR_WAYBACK = ("non_text:", "too_large", "bad_url", "bug:")
+NOT_FOR_WAYBACK = ("non_text:", "too_large", extract.OVER_LIMIT, "bad_url", "bug:")
 
 WAYBACK_CDX = "https://web.archive.org/cdx/search/cdx"
 WAYBACK_CONCURRENCY = 4  # archive.org is a nonprofit; keep the load modest
@@ -149,6 +149,9 @@ class Reader:
         if not (ctype in HTML_TYPES or ctype in TEXT_TYPES or ctype in SNIFF_TYPES or ctype == "application/pdf"):
             f.error = f"non_text:{ctype}"  # images, video, archives...: never download the body
             return f
+        if extract.over_limit(headers.get("Content-Length")):
+            f.error = extract.OVER_LIMIT
+            return f
         it = chunks.__aiter__()
         try:
             first = await it.__anext__()
@@ -173,6 +176,9 @@ class Reader:
             buf = bytearray(first)
             async for chunk in it:
                 buf += chunk
+                if extract.over_limit(len(buf)):  # its size wasn't given, or was that of the compressed page
+                    f.kind, f.error = None, extract.OVER_LIMIT
+                    return f
             f.body = bytes(buf)
         return f
 
@@ -184,11 +190,16 @@ class Reader:
                 out.write(first)
                 async for chunk in it:
                     out.write(chunk)
+                    if extract.over_limit(out.tell()):
+                        f.kind, f.error = None, extract.OVER_LIMIT
+                        break
         except BaseException:
             path.unlink(missing_ok=True)
             self.pdf_slots.release()
             raise
         f.pdf_path = str(path)
+        if f.error:
+            self.release_pdf(f)
 
     def release_pdf(self, f: Fetched) -> None:
         if f.pdf_path:
