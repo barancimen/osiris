@@ -1,9 +1,12 @@
-"""Links to a video's transcript count as the video."""
+"""Links to a video's transcript count as the video, and a video that can't be played says why."""
 
 from pathlib import Path
 
 import pytest
+import youtube_transcript_api
+from youtube_transcript_api._errors import VideoUnplayable
 
+from osiris import youtube
 from osiris.route import Route, route
 from osiris.store import Store
 
@@ -44,3 +47,21 @@ def test_a_new_transcript_link_to_a_saved_video_is_not_fetched(tmp_path: Path):
     store.add([route(TRANSCRIPT)])
     assert not store.pending("youtube") and not store.pending("generic")
     store.close()
+
+
+@pytest.mark.parametrize("words, details, reason", [
+    ("This video is private", ["If the owner of this video has granted you access, please ", "sign in", "."], "private"),
+    ("This video has been removed for violating YouTube's Community Guidelines", [], "removed"),
+    ("This video is no longer available because the YouTube account associated with this video has been terminated.", [], "account_terminated"),
+    ("This video is available to this channel's members on level: Tier (or any higher priced level).", [], "members_only"),
+    ("Please sign in", ["This helps protect our community. ", "Learn more"], "needs_sign_in"),
+    ("Video unavailable", ["The uploader has not made this video available in your country"], "not_in_your_country"),
+    ("Something new", [], "VideoUnplayable"),
+    (None, [], "VideoUnplayable"),
+])
+def test_an_unplayable_video_says_why(monkeypatch, words, details, reason):
+    def refuse(self, video_id):
+        raise VideoUnplayable(video_id, words, details)
+
+    monkeypatch.setattr(youtube_transcript_api.YouTubeTranscriptApi, "list", refuse)
+    assert youtube.fetch_video("aaaaaaaaaaa") == {"status": "failed", "reason": reason}

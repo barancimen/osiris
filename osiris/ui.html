@@ -1163,6 +1163,14 @@ const REASONS = [
   [/^no_transcript$/, "The video has no captions."],
   [/^bot_check$/, "YouTube asked to confirm you're not a bot for this video, or sent an empty transcript, while other videos went through. Retrying failed items later may work."],
   [/^unavailable$/, "The video or list is private, removed or otherwise unavailable."],
+  [/^private$/, "The video is private."],
+  [/^removed$/, "The video was removed from YouTube."],
+  [/^account_terminated$/, "YouTube closed the account that uploaded the video."],
+  [/^members_only$/, "Only paying members of the channel can watch the video."],
+  [/^needs_sign_in$/, "YouTube only shows the video to people who are signed in."],
+  [/^needs_payment$/, "The video has to be bought or rented."],
+  [/^not_in_your_country$/, "The video isn't available in your country."],
+  [/^not_started$/, "The video hasn't been shown yet. Trying again after it has may work."],
   [/^[A-Z]\w+$/, "YouTube wouldn't give the captions for this video, for example because it's age-restricted."],
   [/^(api_error|youtube_request_failed|list_error)$/, "The source's API returned an error. Trying again later may work."],
   [/^bad_url$/, "The URL isn't valid."],
@@ -1174,9 +1182,9 @@ const reasonLabel = reason => (reason || "unknown").replace(/^http_(\d+)$/, "HTT
 
 // reasons fall into the first group that matches
 const REASON_GROUPS = [
-  ["Gone, or in no archive", "The page, file or post no longer exists, or the archives that keep copies don't have it.", /^(http_(404|410)|dns|not_found|not_in_scry|unavailable|file_missing)$/],
+  ["Gone, or in no archive", "The page, file or post no longer exists, or the archives that keep copies don't have it.", /^(http_(404|410)|dns|not_found|not_in_scry|unavailable|private|removed|account_terminated|file_missing)$/],
   ["Connection or server trouble", "The site was slow, down or overloaded. These often work when tried again later.", /^(http_(429|5\d\d)|host_down|dns_timeout|timeout|connect|payload|socket_timeout|no_network|ssl|api_error|youtube_request_failed|list_error)$/],
-  ["Refused, or needs a login", "The site turned osiris away. Cookies, the headless browser or a page saved with SingleFile can often get these.", /^(http_\d+|challenge|redirects|bot_check)$/],
+  ["Refused, or needs a login", "The site turned osiris away. Cookies, the headless browser or a page saved with SingleFile can often get these.", /^(http_\d+|challenge|redirects|bot_check|members_only|needs_sign_in|needs_payment|not_in_your_country|not_started)$/],
   ["Left out for its size", "The file is larger than the limit you set under Advanced.", /^over_size_limit$/],
   ["Nothing readable came out", "It was fetched, but no text could be taken from it.", /^(no_text|non_text:.*|pdf_error.*|not_a_pdf.*|djvu_error|drm_protected|no_transcript|too_large|extract_crashed|extract_timeout|huge_tree|ocr_timeout|file_unreadable|[A-Z]\w+)$/],
   ["Something else", "Anything that doesn't fit the other groups.", /^/],

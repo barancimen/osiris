@@ -157,6 +157,27 @@ def _paragraphs(captions) -> str:
     return "\n\n".join(textwrap.wrap(" ".join(words.split()), PARAGRAPH, break_long_words=False, break_on_hyphens=False))
 
 
+# YouTube's words for why a video can't be played → the reason recorded for it. The first match counts
+UNPLAYABLE = tuple((re.compile(words, re.I), reason) for words, reason in (
+    (r"account.*terminated", "account_terminated"),
+    (r"channel.s members|members.only", "members_only"),
+    (r"\bprivate\b", "private"),
+    (r"\bcountry\b", "not_in_your_country"),
+    (r"\bpayment\b|\brent\b|\bpurchase\b", "needs_payment"),
+    (r"premieres? |live event will begin", "not_started"),
+    (r"\bremoved\b|no longer available", "removed"),
+    (r"\bsign in\b", "needs_sign_in"),
+))
+
+
+def _why_unplayable(video_id: str, e) -> str:
+    """The reason to record for a VideoUnplayable, which keeps its name when YouTube's words are new."""
+    main, details = e.reason or "", " ".join(e.sub_reasons or ())
+    log.debug("youtube: %s: YouTube says: %s", video_id, " ".join(f"{main} {details}".split()) or "nothing")
+    # the details can offer to sign in whatever the reason is, so the main words go first
+    return next((reason for text in (main, details) for words, reason in UNPLAYABLE if words.search(text)), type(e).__name__)
+
+
 def fetch_video(video_id: str) -> dict:
     """Runs on the lane's worker thread. {status, reason, meta, body}, or raises Blocked."""
     from youtube_transcript_api import YouTubeTranscriptApi
@@ -188,7 +209,9 @@ def fetch_video(video_id: str) -> dict:
         reason = "no_transcript"
     except (errors.VideoUnavailable, errors.InvalidVideoId):
         return {"status": "failed", "reason": "unavailable"}
-    except errors.CouldNotRetrieveTranscript as e:  # age-restricted, unplayable, ...: --retry-failed tries again
+    except errors.VideoUnplayable as e:
+        return {"status": "failed", "reason": _why_unplayable(video_id, e)}
+    except errors.CouldNotRetrieveTranscript as e:  # age-restricted, ...: --retry-failed tries again
         return {"status": "failed", "reason": type(e).__name__}
 
     info = _oembed(video_id)

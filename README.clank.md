@@ -537,9 +537,12 @@ A document the DOI pass saved is `ok` but holds only the abstract, not the paper
 | `not_found` | The source says it doesn't exist: an unknown arXiv ID, a deleted or private GitHub repo, a deleted Hacker News item, LessWrong post or Stack Exchange question, a Reddit post neither archive has, or a tweet GetXAPI can't return because it was deleted or its account is protected or suspended | None | Nothing |
 | `api_error`, `bad_response:<error>`, `network` | Stack Exchange's, Hacker News', LessWrong's or GitHub's API failed or couldn't be reached | None | Trying later |
 | `bot_check` | YouTube refused this video, or sent an empty transcript for it, while others went through | None | Trying later |
-| `unavailable` | The YouTube video or list is private, removed or otherwise unavailable | None | Nothing |
+| `unavailable` | The YouTube video is no longer available, or the list is private, removed or otherwise unavailable | None | Nothing |
+| `private`, `removed`, `account_terminated` | The YouTube video is private or was removed, or its uploader's account was closed | None | Nothing. **Use Scry's transcripts first** may have it |
+| `members_only`, `needs_sign_in`, `needs_payment`, `not_in_your_country` | YouTube only shows this video to paying members, signed-in people, buyers or other countries | None | **Use Scry's transcripts first** may have it |
+| `not_started` | The YouTube video hasn't been shown yet | None | Trying later |
 | `youtube_request_failed`, `list_error` | YouTube's answer was an error | None | Trying later |
-| A name in CamelCase, such as `AgeRestricted` or `VideoUnplayable` | YouTube wouldn't give this video's captions | None | Trying later sometimes works. **Use Scry's transcripts first** may have it |
+| A name in CamelCase, such as `AgeRestricted` or `VideoUnplayable` | YouTube wouldn't give this video's captions. For `VideoUnplayable`, the detailed log has YouTube's explanation | None | Trying later sometimes works. **Use Scry's transcripts first** may have it |
 | `file_missing` | The local file isn't at its path on this machine, usually because the archive was moved or the drive isn't mounted | None | Running where the file is, then **Try failed URLs again** |
 | `file_unreadable` | The local file couldn't be opened | None | Checking its permissions |
 | `drm_protected` | The ebook is under DRM | None | Nothing |
