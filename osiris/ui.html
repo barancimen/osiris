@@ -220,6 +220,12 @@ mark.here { background: var(--warn); color: var(--panel); box-shadow: 0 0 0 1px 
 .fail-row .hint { font-weight: 400; margin-left: 6px; }
 .fail-section { position: sticky; top: 0; background: var(--sunk); padding: 2px 12px; font-size: 13.5px; font-weight: 650; border-bottom: 1px solid var(--line); }
 .fail-url { overflow-wrap: anywhere; }
+.item-row { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--line); padding: 4px 12px; }
+.item-row:hover { background: var(--sunk); }
+.item-row > div { flex: 1; min-width: 0; }
+.item-row a { color: var(--text); text-decoration: none; }
+.item-row .fail-url a:hover { text-decoration: underline; }
+.item-row .where { color: var(--muted); font-size: 13px; margin-top: 1px; overflow-wrap: anywhere; }
 .report-list { height: min(60vh, 560px); overflow-y: auto; }
 .report-row { display: block; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); padding: 4px 12px; cursor: pointer; color: var(--text); }
 .report-row:hover { background: var(--sunk); }
@@ -348,6 +354,8 @@ const HELP = {
   thin_under: "A document with fewer characters than this is marked Thin, and the fallbacks try to find a better copy.",
   concurrency: "How many downloads can run at the same time, across all sites.",
   per_host: "How many downloads can run at the same time on any one site. Higher is faster, and more likely to get you blocked.",
+  "item-osiris": "Open this document in osiris. Middle click opens it in a new tab.",
+  "item-original": "Open the original in a new tab: the web page, or the file on this computer.",
   worker_mem_mb: "How much memory one document may use while being read. Past it, that document fails instead of slowing your computer down. 0 means no limit.",
   "host-limits": "Sites matching a pattern share one queue, so you can slow down one that blocks you. * matches anything, as in scholar.google.*",
   page_timeout: "The longest one download may take, PDFs included. Raise it if large PDFs fail with a timeout on a slow connection.",
@@ -805,7 +813,7 @@ function renderState(s) {
   ].map(([n, l, key]) => h("div", {class: "stat"}, h("b", {}, n), h("span", {}, term(l, help(key))))));
 
   const laneEl = $("#lanes");
-  if (laneEl) {
+  if (laneEl && !laneEl.matches(":active")) {  // redrawn halfway through a click, the click would be lost
     const names = Object.keys(lanes).sort((a, b) => (a === "skip") - (b === "skip") || Object.values(lanes[b]).reduce((x, y) => x + y, 0) - Object.values(lanes[a]).reduce((x, y) => x + y, 0));
     laneEl.replaceChildren(names.length ? h("table", {},
       h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Source"),
@@ -1236,6 +1244,25 @@ const Failures = {
     if (fresh && $("#fail-list").open) FailList.load();
   },
 };
+// One item of the two lists below. Its page in osiris and its original are real links, so a middle click opens a new tab
+function itemRow(it, dialog, title, where) {
+  const original = /^https?:/i.test(it.url) ? it.url : it.id && it.url.startsWith("file:") && it.reason !== "file_missing" ? `/original/${it.id}` : null;
+  const inOsiris = (props, text) => h("a", {...props, title: help("item-osiris"), href: `#documents/${it.id}`, onclick: e => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;  // the browser's own ways of opening a link elsewhere
+    e.preventDefault();
+    dialog.close();
+    showTab("documents");
+    guarded(() => Docs.show(it.id))();
+  }}, text);
+  const toOriginal = (props, text) => h("a", {...props, title: help("item-original"), href: original, target: "_blank", rel: "noreferrer noopener"}, text);
+  return h("div", {class: "item-row"},
+    h("div", {},
+      h("div", {class: "fail-url"}, it.id ? inOsiris({}, title) : original ? toOriginal({}, title) : title),
+      h("div", {class: "where"}, where.filter(Boolean).join(" · "))),
+    it.id && inOsiris({class: "btn small"}, "osiris page"),
+    original && toOriginal({class: "btn small"}, "Original page"));
+}
+
 // the documents behind one row of that card, kept up to date while it's open
 const FailList = {
   reasons: [], scope: "all", host: "", items: [], total: 0, seq: 0, painted: "",
@@ -1283,19 +1310,12 @@ const FailList = {
     list.replaceChildren(...this.items.flatMap(it => {
       const head = this.reasons.length > 1 && it.reason !== section ? h("div", {class: "fail-section", title: explainReason(it.reason)}, `${reasonName(it.reason)} · ${fmt(r.counts[it.reason])}`) : null;
       section = it.reason;
-      const row = h("button", {class: "report-row", onclick: () => this.show(it.id)},
-        h("div", {class: "fail-url"}, readable(it.url)),
-        h("div", {class: "where"}, [it.host, LANE_LABEL[it.lane] || it.lane, when(it.at), it.in_run && Failures.runLabel.toLowerCase()].filter(Boolean).join(" · ")));
+      const row = itemRow(it, $("#fail-list"), readable(it.url), [it.host, LANE_LABEL[it.lane] || it.lane, when(it.at), it.in_run && Failures.runLabel.toLowerCase()]);
       return head ? [head, row] : [row];
     }));
     if (!this.items.length) list.append(h("p", {class: "hint", style: "padding:6px 12px"}, "None of these."));
     if (this.total > this.items.length) list.append(h("div", {class: "more"}, h("button", {class: "btn", onclick: () => this.load(true)}, "Show more")));
     list.scrollTop = top;
-  },
-  show(id) {
-    $("#fail-list").close();
-    showTab("documents");
-    guarded(() => Docs.show(id))();
   },
 };
 
@@ -1345,22 +1365,12 @@ const SourceList = {
     const list = $("#source-rows"), top = list.scrollTop;
     const readable = url => { try { return decodeURI(url); } catch { return url; } };
     const when = at => at ? new Date(at).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}) : "";
-    list.replaceChildren(...this.items.map(it => {
-      const web = /^https?:/i.test(it.url);
-      return h("button", {class: "report-row", disabled: !it.id && !web, title: it.id ? "" : "Not a document: opens the link itself",
-          onclick: () => it.id ? this.show(it.id) : window.open(it.url, "_blank", "noopener")},
-        h("div", {class: "fail-url"}, it.title || readable(it.url)),
-        h("div", {class: "where"}, [it.title && readable(it.url), it.host, it.reason && reasonName(it.reason),
-          it.chars != null && ["ok", "thin"].includes(this.status) && `${fmt(it.chars)} characters`, when(it.at)].filter(Boolean).join(" · ")));
-    }));
+    list.replaceChildren(...this.items.map(it => itemRow(it, $("#source-list"), it.title || readable(it.url),
+      [it.title && readable(it.url), it.host, it.reason && reasonName(it.reason),
+        it.chars != null && ["ok", "thin"].includes(this.status) && `${fmt(it.chars)} characters`, when(it.at)])));
     if (!this.items.length) list.append(h("p", {class: "hint", style: "padding:6px 12px"}, "None of these."));
     if (this.total > this.items.length) list.append(h("div", {class: "more"}, h("button", {class: "btn", onclick: () => this.load(true)}, "Show more")));
     list.scrollTop = top;
-  },
-  show(id) {
-    $("#source-list").close();
-    showTab("documents");
-    guarded(() => Docs.show(id))();
   },
 };
 
